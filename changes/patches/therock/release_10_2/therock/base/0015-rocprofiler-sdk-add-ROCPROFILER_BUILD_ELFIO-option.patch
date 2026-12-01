@@ -1,0 +1,69 @@
+From a85ac2910f6ce39dee38971314989ebf7f722dc8 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 10:15:25 -0800
+Subject: [PATCH] rocprofiler-sdk add ROCPROFILER_BUILD_ELFIO option
+
+TheRock 10.2 already defines ROCPROFILER_BUILD_ELFIO,
+which defaults to ON, and searches for an installed
+ELFIO package when it is OFF. Require CMake CONFIG mode
+for that lookup, as in the original patch.
+
+This lets TheRock install the same ELFIO version used by
+rocprofiler-sdk and patch it for GCC 15. The original
+failure was in elf_types.hpp: unknown type name uint16_t.
+The installed ELFIO version may also serve other projects.
+
+Fixes: https://github.com/ROCm/TheRock/issues/3517
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ ...k-add-ROCPROFILER_BUILD_ELFIO-option.patch | 37 +++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+ create mode 100644 patches/amd-mainline/rocm-systems/0008-rocprofiler-sdk-add-ROCPROFILER_BUILD_ELFIO-option.patch
+
+diff --git a/patches/amd-mainline/rocm-systems/0008-rocprofiler-sdk-add-ROCPROFILER_BUILD_ELFIO-option.patch b/patches/amd-mainline/rocm-systems/0008-rocprofiler-sdk-add-ROCPROFILER_BUILD_ELFIO-option.patch
+new file mode 100644
+index 0000000..eabbf91
+--- /dev/null
++++ b/patches/amd-mainline/rocm-systems/0008-rocprofiler-sdk-add-ROCPROFILER_BUILD_ELFIO-option.patch
+@@ -0,0 +1,37 @@
++From caf5dbd703dfafc1a2cc5eace0f74ad8c30d31ee Mon Sep 17 00:00:00 2001
++From: Mika Laitio <mika.laitio@amd.com>
++Date: Wed, 2 Dec 2026 10:14:54 -0800
++Subject: [PATCH] rocprofiler-sdk add ROCPROFILER_BUILD_ELFIO option
++
++TheRock 10.2 already provides ROCPROFILER_BUILD_ELFIO and
++uses the system ELFIO package when it is OFF. Require the
++ELFIO CMake config package for that path, preserving the
++10.0 patch's intended package lookup.
++
++Using TheRock's ELFIO package lets it be patched for GCC 15
++and avoids the missing uint16_t error in elf_types.hpp.
++The same ELFIO package can serve other projects.
++
++Fixes: https://github.com/ROCm/TheRock/issues/3517
++
++Signed-off-by: Mika Laitio <mika.laitio@amd.com>
++---
++ projects/rocprofiler-sdk/external/CMakeLists.txt | 2 +-
++ 1 file changed, 1 insertion(+), 1 deletion(-)
++
++diff --git a/projects/rocprofiler-sdk/external/CMakeLists.txt b/projects/rocprofiler-sdk/external/CMakeLists.txt
++index a5b17cfdf0..b28ce49bed 100644
++--- a/projects/rocprofiler-sdk/external/CMakeLists.txt
+++++ b/projects/rocprofiler-sdk/external/CMakeLists.txt
++@@ -226,7 +226,7 @@ if(ROCPROFILER_BUILD_ELFIO)
++                                    INTERFACE ${ELFIO_INCLUDE_DIR})
++     endif()
++ else()
++-    find_package(elfio REQUIRED GLOBAL)
+++    find_package(elfio CONFIG REQUIRED GLOBAL)
++     target_link_libraries(rocprofiler-sdk-elfio INTERFACE elfio::elfio)
++ endif()
++ 
++-- 
++2.43.0
++
+-- 
+2.43.0
+

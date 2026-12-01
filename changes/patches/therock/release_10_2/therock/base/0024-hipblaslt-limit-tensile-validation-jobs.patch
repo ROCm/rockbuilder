@@ -1,0 +1,100 @@
+From 42787a799ecbbd64a66f34e50700bf8d89f5e5c5 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 10:19:45 -0800
+Subject: [PATCH] Add hipBLASLt validation job limit
+
+On 32 CPU, 32 GB memory systems, TensileLogic
+validation killed joblib workers and Clang
+processes with SIGKILL. Pass the maximum CPU
+count from TheRock to hipBLASLt, then cap the
+TensileLogic validation worker count.
+
+The nested 10.2 patch follows hipBLASLt's renamed
+code generation file and relocated Parallel.py.
+
+The original patch was prepared with Codex GPT-5.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ math-libs/BLAS/CMakeLists.txt                 |  1 +
+ ...blaslt-limit-tensile-validation-jobs.patch | 56 +++++++++++++++++++
+ 2 files changed, 57 insertions(+)
+ create mode 100644 patches/amd-mainline/rocm-libraries/0004-hipblaslt-limit-tensile-validation-jobs.patch
+
+diff --git a/math-libs/BLAS/CMakeLists.txt b/math-libs/BLAS/CMakeLists.txt
+index 74d2dc0..c25a89b 100644
+--- a/math-libs/BLAS/CMakeLists.txt
++++ b/math-libs/BLAS/CMakeLists.txt
+@@ -164,6 +164,7 @@ therock_cmake_subproject_declare(hipBLASLt
+   CMAKE_ARGS
+     -DHIP_PLATFORM=amd
+     -DHIPBLASLT_ENABLE_BLIS=OFF  # TODO: Evaluate
++    -DTENSILELITE_BUILD_PARALLEL_LEVEL=${TENSILELITE_BUILD_PARALLEL_LEVEL}
+     # TensileLite's C++ gtest suite (tests/) is Linux-only for now (unvalidated
+     # on Windows); mirrors the TENSILELITE_ENABLE_CLIENT guard below.
+     -DTENSILELITE_BUILD_TESTING=$<IF:$<BOOL:${WIN32}>,OFF,${THEROCK_BUILD_TESTING}>
+diff --git a/patches/amd-mainline/rocm-libraries/0004-hipblaslt-limit-tensile-validation-jobs.patch b/patches/amd-mainline/rocm-libraries/0004-hipblaslt-limit-tensile-validation-jobs.patch
+new file mode 100644
+index 0000000..06e9026
+--- /dev/null
++++ b/patches/amd-mainline/rocm-libraries/0004-hipblaslt-limit-tensile-validation-jobs.patch
+@@ -0,0 +1,56 @@
++From 7eff6c6e20ce986087e2f0f8e6ef3da2ffe09210 Mon Sep 17 00:00:00 2001
++From: Mika Laitio <mika.laitio@amd.com>
++Date: Wed, 2 Dec 2026 10:19:38 -0800
++Subject: [PATCH] hipBLASLt limit Tensile validation jobs
++
++On 32 CPU, 32 GB systems, the validation kernel
++killed joblib workers and Clang processes with
++SIGKILL. Pass hipBLASLt's maximum parallel level
++to TensileLogic validation and cap ParallelMap2's
++worker count by the requested jobs setting.
++
++TheRock 10.2 renamed the code generation CMake file
++and moved TensileLite's Parallel.py. This port keeps
++the original job limit in those new locations.
++
++The original patch was prepared with Codex GPT-5.
++
++Signed-off-by: Mika Laitio <mika.laitio@amd.com>
++---
++ projects/hipblaslt/cmake/hipblaslt_codegen.cmake              | 3 +++
++ projects/hipblaslt/tensilelite/tensilelite/Common/Parallel.py | 4 ++--
++ 2 files changed, 5 insertions(+), 2 deletions(-)
++
++diff --git a/projects/hipblaslt/cmake/hipblaslt_codegen.cmake b/projects/hipblaslt/cmake/hipblaslt_codegen.cmake
++index cda70fe72..e5ca6729f 100644
++--- a/projects/hipblaslt/cmake/hipblaslt_codegen.cmake
+++++ b/projects/hipblaslt/cmake/hipblaslt_codegen.cmake
++@@ -314,6 +314,9 @@ function(create_device_library)
++         --use-bundled-known-bugs
++         --check-all
++     )
+++    if(_cdl_JOBS)
+++        list(APPEND _tensile_logic_args "--jobs=${_cdl_JOBS}")
+++    endif()
++     set(_codegen_dependencies "${_known_bugs_resource}")
++     if(TARGET _rocisa)
++         list(APPEND _codegen_dependencies _rocisa)
++diff --git a/projects/hipblaslt/tensilelite/tensilelite/Common/Parallel.py b/projects/hipblaslt/tensilelite/tensilelite/Common/Parallel.py
++index 1a2bf9e11..a97b591b7 100644
++--- a/projects/hipblaslt/tensilelite/tensilelite/Common/Parallel.py
+++++ b/projects/hipblaslt/tensilelite/tensilelite/Common/Parallel.py
++@@ -213,9 +213,9 @@ def ParallelMap2(
++ 
++     from .GlobalParameters import globalParameters
++ 
++-    threadCount = procs if procs else CPUThreadCount(enable)
++-
++     threadCount = CPUThreadCount(enable)
+++    if procs:
+++        threadCount = min(threadCount, procs)
++ 
++     if threadCount <= 1 and globalParameters["ShowProgressBar"]:
++         # Provide a progress bar for single-threaded operation.
++-- 
++2.43.0
++
+-- 
+2.43.0
+

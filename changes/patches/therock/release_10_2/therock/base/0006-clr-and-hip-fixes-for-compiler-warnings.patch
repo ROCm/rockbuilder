@@ -1,0 +1,84 @@
+From ec0cb5bcefa55644a412a516b403d68128ab01c3 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Tue, 1 Dec 2026 14:45:28 -0800
+Subject: [PATCH] Guard HIP macros for GCC 16 on TheRock 10.2
+
+---
+ ...r-and-hip-fix-various-build-warnings.patch | 65 +++++++++++++++++++
+ 1 file changed, 65 insertions(+)
+ create mode 100644 patches/amd-mainline/rocm-systems/0004-clr-and-hip-fix-various-build-warnings.patch
+
+diff --git a/patches/amd-mainline/rocm-systems/0004-clr-and-hip-fix-various-build-warnings.patch b/patches/amd-mainline/rocm-systems/0004-clr-and-hip-fix-various-build-warnings.patch
+new file mode 100644
+index 0000000..c43c797
+--- /dev/null
++++ b/patches/amd-mainline/rocm-systems/0004-clr-and-hip-fix-various-build-warnings.patch
+@@ -0,0 +1,65 @@
++From 6f2e605ba690b002d16299825db6be49b7a619fc Mon Sep 17 00:00:00 2001
++From: Mika Laitio <mika.laitio@amd.com>
++Date: Tue, 1 Dec 2026 14:45:18 -0800
++Subject: [PATCH] Guard HIP macros for GCC 16 builds
++
++---
++ projects/clr/hipamd/include/hip/amd_detail/host_defines.h | 2 +-
++ projects/clr/hipamd/src/hip_prof_gen.py                   | 2 +-
++ projects/hip/include/hip/hip_common.h                     | 2 +-
++ projects/hip/include/hip/linker_types.h                   | 2 +-
++ 4 files changed, 4 insertions(+), 4 deletions(-)
++
++diff --git a/projects/clr/hipamd/include/hip/amd_detail/host_defines.h b/projects/clr/hipamd/include/hip/amd_detail/host_defines.h
++index 562e4e67cc..03632031b3 100644
++--- a/projects/clr/hipamd/include/hip/amd_detail/host_defines.h
+++++ b/projects/clr/hipamd/include/hip/amd_detail/host_defines.h
++@@ -384,7 +384,7 @@ typedef __hip_internal::int64_t __hip_int64_t;
++ 
++ #define __forceinline__ inline __attribute__((always_inline))
++ 
++-#if __HIP_NO_IMAGE_SUPPORT
+++#if defined(__HIP_NO_IMAGE_SUPPORT) && __HIP_NO_IMAGE_SUPPORT
++ #define __hip_img_chk__                                                                            \
++   __attribute__((unavailable("The image/texture API not supported on the device")))
++ #else
++diff --git a/projects/clr/hipamd/src/hip_prof_gen.py b/projects/clr/hipamd/src/hip_prof_gen.py
++index ad556294d7..645bdf646e 100755
++--- a/projects/clr/hipamd/src/hip_prof_gen.py
+++++ b/projects/clr/hipamd/src/hip_prof_gen.py
++@@ -607,7 +607,7 @@ def generate_prof_header(f, api_map, callback_ids, opts_map):
++     f.write('#define INIT_'+ name + '_CB_ARGS_DATA(cb_data) {};\n')
++   f.write('\n#define INIT_NONE_CB_ARGS_DATA(cb_data) {};\n')
++ 
++-  f.write('\n#if HIP_PROF_HIP_API_STRING\n')
+++  f.write('\n#if defined(HIP_PROF_HIP_API_STRING) && HIP_PROF_HIP_API_STRING\n')
++   # Generating the method for the API args filling
++   f.write('// HIP API args filling helper\n')
++   f.write('static inline void hipApiArgsInit(hip_api_id_t id, hip_api_data_t* data) {\n')
++diff --git a/projects/hip/include/hip/hip_common.h b/projects/hip/include/hip/hip_common.h
++index 6e1da83416..a4268eddf7 100644
++--- a/projects/hip/include/hip/hip_common.h
+++++ b/projects/hip/include/hip/hip_common.h
++@@ -38,7 +38,7 @@
++ #define __HIP_DEVICE_COMPILE__ 1
++ #endif
++ 
++-#if __HIP_DEVICE_COMPILE__ == 0
+++#if !defined(__HIP_DEVICE_COMPILE__) || (__HIP_DEVICE_COMPILE__ == 0)
++ // 32-bit Atomics
++ #define __HIP_ARCH_HAS_GLOBAL_INT32_ATOMICS__ (0)
++ #define __HIP_ARCH_HAS_GLOBAL_FLOAT_ATOMIC_EXCH__ (0)
++diff --git a/projects/hip/include/hip/linker_types.h b/projects/hip/include/hip/linker_types.h
++index 4a8f263e0c..86f3905954 100755
++--- a/projects/hip/include/hip/linker_types.h
+++++ b/projects/hip/include/hip/linker_types.h
++@@ -119,4 +119,4 @@ typedef enum hipLibraryOption_e {
++ #error ("Must define exactly one of __HIP_PLATFORM_AMD__ or __HIP_PLATFORM_NVIDIA__");
++ #endif
++ 
++-#endif  // HIP_INCLUDE_HIP_LINKER_TYPES_H
++\ No newline at end of file
+++#endif  // HIP_INCLUDE_HIP_LINKER_TYPES_H
++-- 
++2.43.0
++
+-- 
+2.43.0
+

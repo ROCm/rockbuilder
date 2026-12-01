@@ -81,6 +81,12 @@ def install_packages(venv_already_existed):
         if IS_WINDOWS:
             run_cmd([python_exec, "-m", "pip", "install", "windows-curses"],
                     "installing windows-curses")
+    if not IS_WINDOWS:
+        run_cmd(
+            [python_exec, "-m", "pip", "install", "nanobind==2.12.0",
+             "numpy>=1.26.0", "pybind11>=2.10.0"],
+            "installing MLIR Python build dependencies",
+        )
 
 def get_in_progress_git_operation(repo_path="."):
     """Return the active patch-related Git operation and state path."""

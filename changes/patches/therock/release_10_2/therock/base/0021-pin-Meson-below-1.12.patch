@@ -1,0 +1,24 @@
+From e2a57a1ba7eaebcae998c30fbc3067bc52503d92 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Tue, 1 Dec 2026 14:34:11 -0800
+Subject: [PATCH] Pin Meson below 1.12 for TheRock sysdeps
+
+---
+ requirements.txt | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/requirements.txt b/requirements.txt
+index a924ec2..234fe24 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,6 +1,6 @@
+ CppHeaderParser>=2.7.4
+ build>=1.2.2
+-meson>=1.7.0
++meson>=1.7.0,<1.12.0
+ packaging==25.0
+ pre-commit>=4.3.0
+ python-magic>=0.4.27; platform_system != "Windows"
+-- 
+2.43.0
+

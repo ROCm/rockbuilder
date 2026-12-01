@@ -1,0 +1,36 @@
+From 38236a4c6d0495e4fa4d046d0fc6a69edfa2c514 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Tue, 1 Dec 2026 13:35:11 -0800
+Subject: [PATCH] Package MLIR Python development files for FlyDSL
+
+Export MLIR aggregate object files and Python package files with the SDK development artifact.
+---
+ compiler/artifact-amd-llvm.toml | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/compiler/artifact-amd-llvm.toml b/compiler/artifact-amd-llvm.toml
+index c74d02a..dea3274 100644
+--- a/compiler/artifact-amd-llvm.toml
++++ b/compiler/artifact-amd-llvm.toml
+@@ -1,9 +1,5 @@
+ [options]
+ unmatched_exclude = [
+-  # The LLVM install also emits per config CMake objects directories. These
+-  # are ok to ignore.
+-  "lib/llvm/lib/objects-*/**",
+-
+   # Various docs or utilities we don't care about.
+   "lib/llvm/share/clang-doc/**",
+   "lib/llvm/share/clang/**",
+@@ -37,6 +33,9 @@ exclude = [
+ [components.dev."compiler/amd-llvm/stage"]
+ include = [
+   "lib/llvm/share/libc++/**",
++  # MLIR's exported aggregate and Python targets refer to these SDK files.
++  "lib/llvm/lib/objects-*/**",
++  "lib/llvm/python_packages/**",
+ ]
+ exclude = [
+   "lib/llvm/lib/clang/**",
+-- 
+2.43.0

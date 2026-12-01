@@ -1,0 +1,63 @@
+From 9dd0a15a5b12056a58f5c3fb56dfd333feccd7eb Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 10:21:28 -0800
+Subject: [PATCH] Add MIOpen ciso646 compatibility backport
+
+TheRock 10.2 already contains the MIOpen develop
+source change that removed ciso646. Keep this
+patch entry with an explicit source note.
+
+The original 10.0 backport addressed a GCC 15 warning:
+ciso646 is not a standard header in C++20, and MIOpen
+promoted the warning to an error. The original patch
+was prepared with GPT-5.6 Sol (gpt-5.6-sol-high).
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ ...pen-remove-deprecated-ciso646-header.patch | 34 +++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+ create mode 100644 patches/amd-mainline/rocm-libraries/0006-MIOpen-remove-deprecated-ciso646-header.patch
+
+diff --git a/patches/amd-mainline/rocm-libraries/0006-MIOpen-remove-deprecated-ciso646-header.patch b/patches/amd-mainline/rocm-libraries/0006-MIOpen-remove-deprecated-ciso646-header.patch
+new file mode 100644
+index 0000000..ad62ece
+--- /dev/null
++++ b/patches/amd-mainline/rocm-libraries/0006-MIOpen-remove-deprecated-ciso646-header.patch
+@@ -0,0 +1,34 @@
++From 0d3b15da57fd76e08078a5baf9d9593aa06474f5 Mon Sep 17 00:00:00 2001
++From: Mika Laitio <mika.laitio@amd.com>
++Date: Wed, 2 Dec 2026 10:21:21 -0800
++Subject: [PATCH] MIOpen remove deprecated ciso646 header
++
++TheRock 10.2 MIOpen already removed ciso646 from
++serializable.hpp. Keep an explicit source note for the
++compatibility fix in the 10.2 patch series.
++
++The original 10.0 backport addressed a GCC 15 warning:
++ciso646 is not a standard header in C++20, and MIOpen
++promoted that warning to an error. The original patch
++was prepared with GPT-5.6 Sol (gpt-5.6-sol-high).
++
++Signed-off-by: Mika Laitio <mika.laitio@amd.com>
++---
++ projects/miopen/src/include/miopen/serializable.hpp | 1 +
++ 1 file changed, 1 insertion(+)
++
++diff --git a/projects/miopen/src/include/miopen/serializable.hpp b/projects/miopen/src/include/miopen/serializable.hpp
++index f0ba10fcf..a85d5bd5a 100644
++--- a/projects/miopen/src/include/miopen/serializable.hpp
+++++ b/projects/miopen/src/include/miopen/serializable.hpp
++@@ -27,6 +27,7 @@
++ #ifndef GUARD_MLOPEN_SERIALIZABLE_HPP
++ #define GUARD_MLOPEN_SERIALIZABLE_HPP
++ 
+++// Keep ciso646 out: C++20 does not provide that deprecated header.
++ #include <miopen/config.h>
++ #include <iostream>
++ #include <sstream>
++-- 
++2.43.0
++
+-- 
+2.43.0
+

@@ -1,0 +1,33 @@
+From e6d5ef1cc01303354d3058ab0c7d8030a1c67337 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 10:16:15 -0800
+Subject: [PATCH] rocprofiler-systems use therock provided elfutils
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ profiler/CMakeLists.txt | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/profiler/CMakeLists.txt b/profiler/CMakeLists.txt
+index 10382c5..cd21aee 100644
+--- a/profiler/CMakeLists.txt
++++ b/profiler/CMakeLists.txt
+@@ -472,6 +472,7 @@ if(THEROCK_ENABLE_ROCPROFSYS)
+       -DROCPROFSYS_BUILD_GTEST=OFF
+       -DROCPROFSYS_BUILD_NLOHMANN_JSON=OFF
+       -DROCPROFSYS_BUILD_SPDLOG=OFF
++      -DROCPROFSYS_BUILD_ELFUTILS=OFF
+       -DROCPROFSYS_USE_HIPFILE="${_rocprofsys_use_hipfile}"
+       -DROCPROFSYS_USE_PYTHON="${_ROCPROFSYS_USE_PYTHON}"
+       -DROCPROFSYS_PYTHON_VERSIONS:STRING="${_ROCPROFSYS_PYTHON_VERSIONS_STR}"
+@@ -487,6 +488,7 @@ if(THEROCK_ENABLE_ROCPROFSYS)
+     CMAKE_INCLUDES
+       therock_explicit_finders.cmake
+     BUILD_DEPS
++      therock-elfutils
+       therock-fmt
+       therock-googletest
+       therock-nlohmann-json
+-- 
+2.43.0
+

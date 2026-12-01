@@ -88,7 +88,7 @@ RCB__CFG__THEROCK_SANITIZER_VALUES = (
 RCB__APPS_CFG__SECTION_APPS                  = "apps"
 RCB__APPS_CFG__KEY__APP_LIST                 = "app_list"
 
-RCB__THEROCK_DEFAULT_CONFIG                  = "therock_10_0"
+RCB__THEROCK_DEFAULT_CONFIG                  = "therock_10_2"
 RCB__THEROCK_CONFIGS = (
     RCB__THEROCK_DEFAULT_CONFIG,
     "therock_dev",

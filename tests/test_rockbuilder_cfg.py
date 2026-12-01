@@ -172,7 +172,8 @@ class TheRockInstallPathTest(unittest.TestCase):
 class ConfigSelectionTest(unittest.TestCase):
     def test_therock_variants_share_name_and_use_separate_patches(self):
         expected_values = {
-            "therock_10_0": ("release/therock-10.0", "release"),
+            "therock_10_0": ("release/therock-10.0", "release_10_0"),
+            "therock_10_2": ("release/therock-10.2", "release_10_2"),
             "therock_dev": ("main", "main"),
         }
         for config_name, expected in expected_values.items():
@@ -428,26 +429,36 @@ class UiManagerRestoreTest(unittest.TestCase):
         self,
         unused_installs,
     ):
-        ui_manager = rockbuilder_cfg.UiManager(FakeScreen(), make_config(""))
+        configs = ("therock_10_0", "therock_10_2", "therock_dev")
+        with mock.patch.object(rcb_const, "RCB__THEROCK_CONFIGS", configs):
+            ui_manager = rockbuilder_cfg.UiManager(
+                FakeScreen(), make_config("")
+            )
         build_items = [
-            (item.get_key(), item.get_value())
+            item
             for item in ui_manager.sdk_list.item_list
             if item.get_key()
             == rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG
         ]
 
         self.assertEqual(
-            build_items,
-            [
-                (
-                    rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG,
-                    "therock_10_0",
-                ),
-                (
-                    rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG,
-                    "therock_dev",
-                ),
-            ],
+            [item.get_value() for item in build_items], list(configs)
+        )
+        self.assertTrue(
+            build_items[0].get_name().startswith("Build TheRock 10.0.0: ")
+        )
+        self.assertTrue(
+            build_items[0].get_name().endswith("/rocm_10_0_0")
+        )
+        self.assertTrue(
+            build_items[1].get_name().startswith("Build TheRock 10.2.0: ")
+        )
+        self.assertTrue(
+            build_items[1].get_name().endswith("/rocm_10_2_0")
+        )
+        self.assertEqual(
+            build_items[2].get_name(),
+            "Build TheRock development main branch",
         )
 
     @mock.patch(
@@ -587,7 +598,7 @@ class UiManagerRestoreTest(unittest.TestCase):
     ):
         config = make_config(
             "[rocm_sdk]\n"
-            "rocm_sdk_build_config = ['therock_10_0']\n"
+            "rocm_sdk_build_config = ['therock_10_2']\n"
         )
 
         ui_manager = rockbuilder_cfg.UiManager(FakeScreen(), config)
@@ -597,7 +608,7 @@ class UiManagerRestoreTest(unittest.TestCase):
             selected_sdk.get_key(),
             rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG,
         )
-        self.assertEqual(selected_sdk.get_value(), "therock_10_0")
+        self.assertEqual(selected_sdk.get_value(), "therock_10_2")
 
     @mock.patch(
         "rockbuilder_cfg.discover_rocm_sdk_installs",

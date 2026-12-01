@@ -1,0 +1,146 @@
+From c61c55ed8d77dba4fe56acef401a48aa52ba83e9 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 10:20:48 -0800
+Subject: [PATCH] Add hipTensor Clang link directory guard
+
+Add an amd-mainline rocm-libraries patch for hipTensor.
+The original linker failure was ld.lld reporting
+Scrt1.o incompatible with elf32-i386. An undefined
+HIPTENSOR_CLANG_ROOT expanded an unconditional option
+to -L/lib. Some Linux distributions keep 32-bit libraries
+or linker scripts there, causing a 32-bit libc script to
+be selected for a 64-bit hipTensor link.
+
+Add the Clang library directory only when the root is
+defined and non-empty. Reject a non-empty root without
+a lib directory. Preserve test and sample links when the
+variable is unset. Cover both 10.2 test functions.
+
+The original patch was prepared with Codex GPT-5.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ ...guard-hiptensor-clang-link-directory.patch | 111 ++++++++++++++++++
+ 1 file changed, 111 insertions(+)
+ create mode 100644 patches/amd-mainline/rocm-libraries/0005-guard-hiptensor-clang-link-directory.patch
+
+diff --git a/patches/amd-mainline/rocm-libraries/0005-guard-hiptensor-clang-link-directory.patch b/patches/amd-mainline/rocm-libraries/0005-guard-hiptensor-clang-link-directory.patch
+new file mode 100644
+index 0000000..050a3c7
+--- /dev/null
++++ b/patches/amd-mainline/rocm-libraries/0005-guard-hiptensor-clang-link-directory.patch
+@@ -0,0 +1,111 @@
++From 29f98ca719703ef8e32ea8aa748aa9d4e71072e8 Mon Sep 17 00:00:00 2001
++From: Mika Laitio <mika.laitio@amd.com>
++Date: Wed, 2 Dec 2026 10:20:38 -0800
++Subject: [PATCH] Guard hipTensor Clang link directory
++
++The original failure was ld.lld selecting an elf32-i386
++Scrt1.o for a 64-bit hipTensor link. When
++HIPTENSOR_CLANG_ROOT was undefined, an unconditional
++-L${HIPTENSOR_CLANG_ROOT}/lib expanded to -L/lib.
++Some Linux distributions keep 32-bit libraries or
++linker scripts in /lib.
++
++Add the Clang library directory only when the root is
++defined and non-empty. Reject a non-empty root without
++a lib directory. Preserve sample and test links when the
++variable is unset. TheRock 10.2 adds a second test
++function, so guard it as well.
++
++The original patch was prepared with Codex GPT-5.
++
++Signed-off-by: Mika Laitio <mika.laitio@amd.com>
++---
++ projects/hiptensor/samples/CMakeLists.txt | 12 ++++++++++--
++ projects/hiptensor/test/CMakeLists.txt    | 24 +++++++++++++++++++----
++ 2 files changed, 30 insertions(+), 6 deletions(-)
++
++diff --git a/projects/hiptensor/samples/CMakeLists.txt b/projects/hiptensor/samples/CMakeLists.txt
++index dff2c6646..41fd462ef 100644
++--- a/projects/hiptensor/samples/CMakeLists.txt
+++++ b/projects/hiptensor/samples/CMakeLists.txt
++@@ -44,12 +44,20 @@ if(CMAKE_PROJECT_NAME STREQUAL "hiptensor")
++             set_target_properties(${BINARY_NAME} PROPERTIES LINKER_LANGUAGE C)
++         endif()
++ 
+++        if(DEFINED HIPTENSOR_CLANG_ROOT AND NOT "${HIPTENSOR_CLANG_ROOT}" STREQUAL "")
+++            if(NOT IS_DIRECTORY "${HIPTENSOR_CLANG_ROOT}/lib")
+++                message(FATAL_ERROR
+++                        "HIPTENSOR_CLANG_ROOT does not contain a lib directory: ${HIPTENSOR_CLANG_ROOT}")
+++            endif()
+++            target_link_directories(${BINARY_NAME} PRIVATE "${HIPTENSOR_CLANG_ROOT}/lib")
+++        endif()
+++
++         # Sample must propagate the build interface includes to make sure
++         # hiptensor includes are captured at runtime.
++         if(WIN32)
++-            target_link_libraries(${BINARY_NAME} PRIVATE hiptensor::hiptensor "-L${HIPTENSOR_CLANG_ROOT}/lib")
+++            target_link_libraries(${BINARY_NAME} PRIVATE hiptensor::hiptensor)
++         else()
++-            target_link_libraries(${BINARY_NAME} PRIVATE hiptensor::hiptensor "-L${HIPTENSOR_CLANG_ROOT}/lib" "-Wl,-rpath=$ORIGIN/../${CMAKE_INSTALL_LIBDIR}" "-fno-rtlib-add-rpath")
+++            target_link_libraries(${BINARY_NAME} PRIVATE hiptensor::hiptensor "-Wl,-rpath=$ORIGIN/../${CMAKE_INSTALL_LIBDIR}" "-fno-rtlib-add-rpath")
++         endif()
++         target_include_directories(${BINARY_NAME} PRIVATE
++                                 ${CMAKE_CURRENT_SOURCE_DIR}
++diff --git a/projects/hiptensor/test/CMakeLists.txt b/projects/hiptensor/test/CMakeLists.txt
++index 4f057e518..e6a0605e9 100644
++--- a/projects/hiptensor/test/CMakeLists.txt
+++++ b/projects/hiptensor/test/CMakeLists.txt
++@@ -222,15 +222,23 @@ function(add_hiptensor_test BINARY_NAME YAML_CONFIG_FILE TEST_SOURCES)
++     target_compile_options(${BINARY_NAME} PRIVATE ${CLANG_DRIVER_MODE})
++     target_link_options(${BINARY_NAME} PRIVATE ${CLANG_DRIVER_MODE})
++ 
+++    if(DEFINED HIPTENSOR_CLANG_ROOT AND NOT "${HIPTENSOR_CLANG_ROOT}" STREQUAL "")
+++        if(NOT IS_DIRECTORY "${HIPTENSOR_CLANG_ROOT}/lib")
+++            message(FATAL_ERROR
+++                    "HIPTENSOR_CLANG_ROOT does not contain a lib directory: ${HIPTENSOR_CLANG_ROOT}")
+++        endif()
+++        target_link_directories(${BINARY_NAME} PRIVATE "${HIPTENSOR_CLANG_ROOT}/lib")
+++    endif()
+++
++     # Test must propagate the build interface includes to make sure
++     # hiptensor includes are captured at runtime.
++     # hiptensor::host_reference supplies the CPU reference + data-type helpers that are no
++     # longer exported from libhiptensor.so (hidden-visibility baseline). It must precede
++     # hiptensor::hiptensor so those symbols resolve from the static copy, not the .so.
++     if(WIN32)
++-        target_link_libraries(${BINARY_NAME} PRIVATE hiptensor::host_reference hiptensor::hiptensor hiptensor_llvm GTest::gtest "-L${HIPTENSOR_CLANG_ROOT}/lib")
+++        target_link_libraries(${BINARY_NAME} PRIVATE hiptensor::host_reference hiptensor::hiptensor hiptensor_llvm GTest::gtest)
++     else()
++-        target_link_libraries(${BINARY_NAME} PRIVATE hiptensor::host_reference hiptensor::hiptensor hiptensor_llvm GTest::gtest "-L${HIPTENSOR_CLANG_ROOT}/lib"
+++        target_link_libraries(${BINARY_NAME} PRIVATE hiptensor::host_reference hiptensor::hiptensor hiptensor_llvm GTest::gtest
++                               "-Wl,-rpath=$ORIGIN/../${CMAKE_INSTALL_LIBDIR}" "-fno-rtlib-add-rpath")
++     endif()
++ 
++@@ -308,14 +316,22 @@ function(add_hiptensor_unit_test)
++     target_compile_options(${BINARY_NAME} PRIVATE ${CLANG_DRIVER_MODE})
++     target_link_options(${BINARY_NAME} PRIVATE ${CLANG_DRIVER_MODE})
++ 
+++    if(DEFINED HIPTENSOR_CLANG_ROOT AND NOT "${HIPTENSOR_CLANG_ROOT}" STREQUAL "")
+++        if(NOT IS_DIRECTORY "${HIPTENSOR_CLANG_ROOT}/lib")
+++            message(FATAL_ERROR
+++                    "HIPTENSOR_CLANG_ROOT does not contain a lib directory: ${HIPTENSOR_CLANG_ROOT}")
+++        endif()
+++        target_link_directories(${BINARY_NAME} PRIVATE "${HIPTENSOR_CLANG_ROOT}/lib")
+++    endif()
+++
++     # Test must propagate the build interface includes to make sure
++     # hiptensor includes are captured at runtime.
++     # See add_hiptensor_test: host_reference must precede hiptensor so the now-hidden CPU
++     # reference / data-type helper symbols resolve from the static copy, not the .so.
++     if(WIN32)
++-        target_link_libraries(${BINARY_NAME} PRIVATE hiptensor::host_reference hiptensor::hiptensor hiptensor_llvm GTest::gtest "-L${HIPTENSOR_CLANG_ROOT}/lib")
+++        target_link_libraries(${BINARY_NAME} PRIVATE hiptensor::host_reference hiptensor::hiptensor hiptensor_llvm GTest::gtest)
++     else()
++-        target_link_libraries(${BINARY_NAME} PRIVATE hiptensor::host_reference hiptensor::hiptensor hiptensor_llvm GTest::gtest "-L${HIPTENSOR_CLANG_ROOT}/lib"
+++        target_link_libraries(${BINARY_NAME} PRIVATE hiptensor::host_reference hiptensor::hiptensor hiptensor_llvm GTest::gtest
++                               "-Wl,-rpath=$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
++     endif()
++     target_include_directories(${BINARY_NAME} PRIVATE
++-- 
++2.43.0
++
+-- 
+2.43.0
+

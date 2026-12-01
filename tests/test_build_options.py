@@ -320,7 +320,10 @@ class BuildOptionConfigTest(unittest.TestCase):
             / "changes/patches/therock/main/therock/base"
             / "0002-enable-gfx90a-xnack-and-asan-build-options.patch",
             REPOSITORY_ROOT
-            / "changes/patches/therock/release/therock/base"
+            / "changes/patches/therock/release_10_0/therock/base"
+            / "0003-enable-gfx90a-xnack-and-asan-build-options.patch",
+            REPOSITORY_ROOT
+            / "changes/patches/therock/release_10_2/therock/base"
             / "0003-enable-gfx90a-xnack-and-asan-build-options.patch",
         ]
 

@@ -1,0 +1,36 @@
+From 3685f94e8101ed12c43dad9bb40f2c6fe8c84f02 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 10:13:04 -0800
+Subject: [PATCH] renumber rocm system patches
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ ...gs.patch => 0002-clr-and-hip-fix-various-build-warnings.patch} | 0
+ ...0003-aqlprofile-linking-fix-for-tests-when-ASAN-enabled.patch} | 0
+ ... 0004-roctracer-linking-fix-for-tests-when-ASAN-enabled.patch} | 0
+ ...=> 0005-rccl-use-lto-partitions-32-instead-of-default-8.patch} | 0
+ 4 files changed, 0 insertions(+), 0 deletions(-)
+ rename patches/amd-mainline/rocm-systems/{0004-clr-and-hip-fix-various-build-warnings.patch => 0002-clr-and-hip-fix-various-build-warnings.patch} (100%)
+ rename patches/amd-mainline/rocm-systems/{0006-aqlprofile-linking-fix-for-tests-when-ASAN-enabled.patch => 0003-aqlprofile-linking-fix-for-tests-when-ASAN-enabled.patch} (100%)
+ rename patches/amd-mainline/rocm-systems/{0007-roctracer-linking-fix-for-tests-when-ASAN-enabled.patch => 0004-roctracer-linking-fix-for-tests-when-ASAN-enabled.patch} (100%)
+ rename patches/amd-mainline/rocm-systems/{0009-rccl-use-lto-partitions-32-instead-of-default-8.patch => 0005-rccl-use-lto-partitions-32-instead-of-default-8.patch} (100%)
+
+diff --git a/patches/amd-mainline/rocm-systems/0004-clr-and-hip-fix-various-build-warnings.patch b/patches/amd-mainline/rocm-systems/0002-clr-and-hip-fix-various-build-warnings.patch
+similarity index 100%
+rename from patches/amd-mainline/rocm-systems/0004-clr-and-hip-fix-various-build-warnings.patch
+rename to patches/amd-mainline/rocm-systems/0002-clr-and-hip-fix-various-build-warnings.patch
+diff --git a/patches/amd-mainline/rocm-systems/0006-aqlprofile-linking-fix-for-tests-when-ASAN-enabled.patch b/patches/amd-mainline/rocm-systems/0003-aqlprofile-linking-fix-for-tests-when-ASAN-enabled.patch
+similarity index 100%
+rename from patches/amd-mainline/rocm-systems/0006-aqlprofile-linking-fix-for-tests-when-ASAN-enabled.patch
+rename to patches/amd-mainline/rocm-systems/0003-aqlprofile-linking-fix-for-tests-when-ASAN-enabled.patch
+diff --git a/patches/amd-mainline/rocm-systems/0007-roctracer-linking-fix-for-tests-when-ASAN-enabled.patch b/patches/amd-mainline/rocm-systems/0004-roctracer-linking-fix-for-tests-when-ASAN-enabled.patch
+similarity index 100%
+rename from patches/amd-mainline/rocm-systems/0007-roctracer-linking-fix-for-tests-when-ASAN-enabled.patch
+rename to patches/amd-mainline/rocm-systems/0004-roctracer-linking-fix-for-tests-when-ASAN-enabled.patch
+diff --git a/patches/amd-mainline/rocm-systems/0009-rccl-use-lto-partitions-32-instead-of-default-8.patch b/patches/amd-mainline/rocm-systems/0005-rccl-use-lto-partitions-32-instead-of-default-8.patch
+similarity index 100%
+rename from patches/amd-mainline/rocm-systems/0009-rccl-use-lto-partitions-32-instead-of-default-8.patch
+rename to patches/amd-mainline/rocm-systems/0005-rccl-use-lto-partitions-32-instead-of-default-8.patch
+-- 
+2.43.0
+

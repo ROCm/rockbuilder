@@ -4,6 +4,7 @@
 #   linux: pip3 install curses
 #   windows: pip3 install windows-curses
 import ast
+import configparser
 import curses
 import os
 import subprocess
@@ -580,28 +581,47 @@ class SDKSelectionList(BaseSelectionList):
         build_config_key = (
             rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG
         )
-        release_install_dir = (
-            rcb_const.get_therock_rocm_sdk_install_dir(
-                install_dir_basename="rocm_10_0_0"
+        for config_name in rcb_const.RCB__THEROCK_CONFIGS:
+            config_path = (
+                rcb_const.RCB__ROOT_DIR
+                / rcb_const.RCB__APP_CFG_DEFAULT_DIR_BASENAME
+                / f"{config_name}{rcb_const.RCB__APP_CFG_FILE_SUFFIX}"
             )
-        )
-        self.item_list.append(
-            SelectionItem(
-                "Build TheRock 10.0: " + release_install_dir.as_posix(),
-                build_config_key,
-                "therock_10_0",
-                def_sel,
+            app_config = configparser.ConfigParser()
+            if not app_config.read(config_path):
+                raise FileNotFoundError(config_path)
+            section = rcb_const.RCB__APP_CFG__SECTION_APP_INFO
+            version = app_config.get(
+                section, rcb_const.RCB__APP_CFG__KEY__APP_VERSION
             )
-        )
-        def_sel = False
-        self.item_list.append(
-            SelectionItem(
-                "Build TheRock development main branch",
-                build_config_key,
-                "therock_dev",
-                def_sel,
+            install_basename = app_config.get(
+                section,
+                rcb_const.RCB__APP_CFG__KEY__ROCM_SDK_INSTALL_DIR_BASENAME,
+                fallback=None,
             )
-        )
+            if version == "main":
+                version_label = "development main branch"
+            elif install_basename and install_basename.startswith("rocm_"):
+                version_label = install_basename.removeprefix("rocm_").replace(
+                    "_", "."
+                )
+            else:
+                version_label = version.removeprefix("release/therock-")
+            label = f"Build TheRock {version_label}"
+            if install_basename and "{" not in install_basename:
+                install_dir = rcb_const.get_therock_rocm_sdk_install_dir(
+                    install_dir_basename=install_basename
+                )
+                label += f": {install_dir.as_posix()}"
+            self.item_list.append(
+                SelectionItem(
+                    label,
+                    build_config_key,
+                    config_name,
+                    def_sel,
+                )
+            )
+            def_sel = False
         # add an option/selection to use the rocm sdk that will be installed from the python wheel
         self.item_list.append(
             SelectionItem(
