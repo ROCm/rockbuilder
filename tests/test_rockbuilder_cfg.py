@@ -445,20 +445,24 @@ class UiManagerRestoreTest(unittest.TestCase):
             [item.get_value() for item in build_items], list(configs)
         )
         self.assertTrue(
-            build_items[0].get_name().startswith("Build TheRock 10.0.0: ")
+            build_items[0].get_name().startswith("Build ROCm SDK 10.0.0: ")
         )
         self.assertTrue(
             build_items[0].get_name().endswith("/rocm_10_0_0")
         )
         self.assertTrue(
-            build_items[1].get_name().startswith("Build TheRock 10.2.0: ")
+            build_items[1].get_name().startswith("Build ROCm SDK 10.2.0: ")
         )
         self.assertTrue(
             build_items[1].get_name().endswith("/rocm_10_2_0")
         )
-        self.assertEqual(
-            build_items[2].get_name(),
-            "Build TheRock development main branch",
+        self.assertTrue(
+            build_items[2].get_name().startswith("Build ROCm SDK dev: ")
+        )
+        self.assertTrue(
+            build_items[2].get_name().endswith(
+                "/rocm_dev_<version>_<git_hash>"
+            )
         )
 
     @mock.patch(
@@ -487,6 +491,10 @@ class UiManagerRestoreTest(unittest.TestCase):
             for item in ui_manager.sdk_list.item_list
         }
         self.assertIn(sdk_path.as_posix(), selected_values)
+        self.assertEqual(
+            ui_manager.sdk_list.get_item(0).get_name(),
+            f"Use ROCm SDK: {sdk_path.as_posix()}",
+        )
 
     @mock.patch(
         "rockbuilder_cfg.discover_rocm_sdk_installs",
@@ -562,7 +570,7 @@ class UiManagerRestoreTest(unittest.TestCase):
                 sdk_path.resolve().as_posix(),
             )
             self.assertIn(
-                "Existing ROCm SDK",
+                "Use ROCm SDK",
                 selected_sdk.get_name(),
             )
             self.assertIs(ui_manager.sdk_list.get_item(0), selected_sdk)
@@ -669,6 +677,10 @@ class UiManagerRestoreTest(unittest.TestCase):
             rcb_const.RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_SERVER,
         )
         self.assertEqual(selected_sdk.extra_val, "saved-version")
+        self.assertEqual(
+            selected_sdk.get_name(),
+            f"Install ROCm SDK dev Python wheels: {server}",
+        )
         self.assertEqual(selected_values(ui_manager.gpu_list), ["gfx90a"])
         self.assertFalse(ui_manager.gpu_list.multi_selection)
 
