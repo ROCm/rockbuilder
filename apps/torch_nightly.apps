@@ -1,6 +1,7 @@
 [apps]
 app_list=
     deps_common
+    flydsl
     aotriton_main
     triton_nightly
     torch_nightly

@@ -1,0 +1,37 @@
+From 623e3dde577207c2078d3b447336b643db4bfcf1 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 14:31:03 -0800
+Subject: [PATCH] Adapt ktrace inline assembly to LLVM 24
+
+LLVM 24 adds a convergent argument to InlineAsmOp::create. Pass false for the ktrace store while retaining the LLVM 23 call shape.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ lib/Conversion/FlyKtraceToROCDL/FlyKtraceToROCDL.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/lib/Conversion/FlyKtraceToROCDL/FlyKtraceToROCDL.cpp b/lib/Conversion/FlyKtraceToROCDL/FlyKtraceToROCDL.cpp
+index 744abe0..79acb7c 100644
+--- a/lib/Conversion/FlyKtraceToROCDL/FlyKtraceToROCDL.cpp
++++ b/lib/Conversion/FlyKtraceToROCDL/FlyKtraceToROCDL.cpp
+@@ -13,6 +13,7 @@
+ #include "mlir/Pass/Pass.h"
+ #include "mlir/Transforms/DialectConversion.h"
+ #include "llvm/ADT/StringSwitch.h"
++#include "llvm/Config/llvm-config.h"
+ #include "llvm/Support/MathExtras.h"
+ 
+ #include "flydsl/Conversion/FlyKtraceToROCDL/FlyKtraceToROCDL.h"
+@@ -141,6 +142,9 @@ void storeToRegion(OpBuilder &b, Location loc, const KernelTraceState &st, Value
+   LLVM::InlineAsmOp::create(b, loc, Type(), ValueRange{data, st.rsrc, byteOffset},
+                             (op + " $0, $1, $2").str(), "s,s,s", /*has_side_effects=*/true,
+                             /*is_align_stack=*/false, LLVM::tailcallkind::TailCallKind::None,
++#if LLVM_VERSION_MAJOR >= 24
++                            false, /*convergent*/
++#endif
+                             LLVM::AsmDialectAttr::get(b.getContext(), LLVM::AsmDialect::AD_ATT),
+                             ArrayAttr());
+ }
+-- 
+2.43.0
+

@@ -1,8 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 64a064732403362f3bcb32df472a564d7f127833 Mon Sep 17 00:00:00 2001
 From: Mika Laitio <mika.laitio@amd.com>
 Date: Sat, 29 Aug 2026 19:45:00 -0700
-Subject: [PATCH 3/3] link rocSHMEM device bitcode
- directly
+Subject: [PATCH] link rocSHMEM device bitcode directly
 
 - The ROCm 10.1 SDK provides rocSHMEM device
   implementations in architecture-specific
@@ -63,12 +62,12 @@ Signed-off-by: Mika Laitio <mika.laitio@amd.com>
  1 file changed, 61 insertions(+), 21 deletions(-)
 
 diff --git a/caffe2/CMakeLists.txt b/caffe2/CMakeLists.txt
-index 4f423369189018c9ff3fcd658a38e47e65c86c26..f6ed168978d4493ad86add17811a31356b83c547 100644
+index 6a403763432..93d84981f44 100644
 --- a/caffe2/CMakeLists.txt
 +++ b/caffe2/CMakeLists.txt
-@@ -1549,10 +1549,49 @@ if(USE_ROCM)
-       # rocSHMEM upstream ships device code for a subset of AMD gfx targets only.
-       set(ROCSHMEM_SUPPORTED_ARCH gfx90a gfx942 gfx950 gfx1100 gfx1201)
+@@ -1520,10 +1520,49 @@ if(USE_ROCM)
+         endif()
+       endif()
        set(_torch_rocshmem_build_arches)
 +      set(_rocshmem_objdump_result 1)
 +      get_target_property(
@@ -118,7 +117,7 @@ index 4f423369189018c9ff3fcd658a38e47e65c86c26..f6ed168978d4493ad86add17811a3135
          endif()
        endforeach()
        if(_torch_rocshmem_build_arches)
-@@ -1587,25 +1626,26 @@ if(USE_ROCM)
+@@ -1558,25 +1597,26 @@ if(USE_ROCM)
  
          target_link_libraries(torch_rocshmem PRIVATE roc::rocshmem)
  
