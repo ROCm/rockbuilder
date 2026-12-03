@@ -1,0 +1,36 @@
+From 567e9dcd953fa514b5f412d280b3895331e0c80f Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Thu, 3 Dec 2026 11:50:54 -0800
+Subject: [PATCH] Add hipCCL headers for ROCm image extension
+
+The image_stable extension uses CppExtension even
+on ROCm. Unlike CUDAExtension, CppExtension does
+not add the hipCCL include tree. Newer hipCCL
+Thrust headers include cuda/std, which cannot be
+found through ROCM_HOME/include alone.
+
+Include ROCM_HOME/include/hipccl when installed.
+Older ROCm SDKs without hipCCL keep their existing
+include paths.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ setup.py | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/setup.py b/setup.py
+index 9fef3ced..8e393c19 100644
+--- a/setup.py
++++ b/setup.py
+@@ -320,6 +320,11 @@ def make_image_stable_extension():
+     print("Building image_stable extension")
+ 
+     include_dirs = TORCHVISION_INCLUDE.copy()
++    if IS_ROCM:
++        # CppExtension does not add hipCCL's cuda/std include path.
++        hipccl_include_dir = Path(ROCM_HOME) / "include" / "hipccl"
++        if hipccl_include_dir.is_dir():
++            include_dirs.append(str(hipccl_include_dir))
+     library_dirs = TORCHVISION_LIBRARY.copy()
+     libraries = []
+     define_macros, extra_compile_args = get_macros_and_flags()
