@@ -1,0 +1,65 @@
+From 68fbe6ed8a1e65550933997563293cd8a17d1284 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 18:11:28 -0800
+Subject: [PATCH] Add MIOpen CDNA4 constexpr fix for TheRock 10.2
+
+Carry the main-branch direct-wgrad constexpr fix into
+TheRock 10.2. Rebase the nested patch after the new
+patch_embed shard and number it after the existing
+rocm-libraries patches. Remove the constexpr step
+limit only for generated direct-wgrad shards.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ ...n-cdna4-direct-wgrad-constexpr-limit.patch | 39 +++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+ create mode 100644 patches/amd-mainline/rocm-libraries/0007-fix-miopen-cdna4-direct-wgrad-constexpr-limit.patch
+
+diff --git a/patches/amd-mainline/rocm-libraries/0007-fix-miopen-cdna4-direct-wgrad-constexpr-limit.patch b/patches/amd-mainline/rocm-libraries/0007-fix-miopen-cdna4-direct-wgrad-constexpr-limit.patch
+new file mode 100644
+index 0000000..bbcdf59
+--- /dev/null
++++ b/patches/amd-mainline/rocm-libraries/0007-fix-miopen-cdna4-direct-wgrad-constexpr-limit.patch
+@@ -0,0 +1,39 @@
++From d569fa5b862771f11131d5d02e29b2adc0126544 Mon Sep 17 00:00:00 2001
++From: Mika Laitio <mika.laitio@amd.com>
++Date: Wed, 2 Dec 2026 18:08:42 -0800
++Subject: [PATCH] Fix CDNA4 direct-wgrad constexpr limit
++
++The CDNA4 direct-wgrad swizzle verification exceeds
++Clang's default constexpr step limit with GCC 15
++libstdc++ headers. Keep the static checks enabled
++while removing that limit only for these shards.
++
++Rebase on TheRock 10.2 after patch_embed was added.
++
++Signed-off-by: Mika Laitio <mika.laitio@amd.com>
++---
++ projects/miopen/src/hipconv/src/arch/cdna4/CMakeLists.txt | 6 +++++-
++ 1 file changed, 5 insertions(+), 1 deletion(-)
++
++diff --git a/projects/miopen/src/hipconv/src/arch/cdna4/CMakeLists.txt b/projects/miopen/src/hipconv/src/arch/cdna4/CMakeLists.txt
++index c65f6f1..37344e2 100644
++--- a/projects/miopen/src/hipconv/src/arch/cdna4/CMakeLists.txt
+++++ b/projects/miopen/src/hipconv/src/arch/cdna4/CMakeLists.txt
++@@ -19,12 +19,16 @@ hipconv_autoshard(ARCH         cdna4
++                   CONFIG_TABLE direct/patch_embed/config_table.h
++                   KERNEL       direct/patch_embed/kernel.h
++                   NUM_SHARDS   ${HIPCONV_NUM_SHARDS})
+++# The direct-wgrad swizzle verification exceeds Clang's default constexpr step limit with GCC 15
+++# libstdc++ headers. Keep the verification enabled while removing only the evaluation limit for
+++# these generated shards.
++ hipconv_autoshard(ARCH         cdna4
++                   NAMESPACE    direct_wgrad
++                   KERNEL_CLASS DirectWgrad_ConvKernel
++                   CONFIG_TABLE direct/direct_wgrad/config_table.h
++                   KERNEL       direct/direct_wgrad/kernel.h
++-                  NUM_SHARDS   ${HIPCONV_NUM_SHARDS})
+++                  NUM_SHARDS   ${HIPCONV_NUM_SHARDS}
+++                  EXTRA_HIP_FLAGS "-fconstexpr-steps=0")
++ hipconv_autoshard(ARCH         cdna4
++                   NAMESPACE    depthwise_1d_toeplitz
++                   KERNEL_CLASS Depthwise_1D_Toeplitz_ConvKernel
+-- 
+2.43.0
+
