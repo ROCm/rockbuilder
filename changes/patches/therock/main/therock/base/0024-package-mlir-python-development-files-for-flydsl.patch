@@ -1,17 +1,28 @@
 From edac1d88db40c77ae97627f42471258c410b2200 Mon Sep 17 00:00:00 2001
 From: Mika Laitio <mika.laitio@amd.com>
 Date: Wed, 2 Dec 2026 18:41:53 -0800
-Subject: [PATCH] Package MLIR Python development files for FlyDSL
+Subject: [PATCH] Package MLIR Python development files
+ for FlyDSL
 
-Include the MLIR aggregate objects, Python packages and extension sources in the SDK development artifact so FlyDSL can build against the SDK.
+- Include the MLIR aggregate objects, Python
+  packages and extension sources in the SDK
+  development artifact so FlyDSL can build
+  against the SDK.
+- Enable MLIR aggregate object installation in
+  the compiler pre-hook. Main previously forced
+  it OFF, leaving the packaged SDK unable to
+  build FlyDSL's Python C API library.
+- Force ON so existing build directories with
+  cached OFF values also install the objects.
 
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
- compiler/artifact-amd-llvm.toml | 8 ++++----
- 1 file changed, 4 insertions(+), 4 deletions(-)
+ compiler/artifact-amd-llvm.toml  | 8 ++++----
+ compiler/pre_hook_amd-llvm.cmake | 8 ++++----
+ 2 files changed, 8 insertions(+), 8 deletions(-)
 
 diff --git a/compiler/artifact-amd-llvm.toml b/compiler/artifact-amd-llvm.toml
-index 678e957..2bdc3f1 100644
+index 678e95757f22d6921933c19298531e78861fe0b4..2bdc3f1cc6209b1b1de88a058a07384ba96a1d58 100644
 --- a/compiler/artifact-amd-llvm.toml
 +++ b/compiler/artifact-amd-llvm.toml
 @@ -1,9 +1,5 @@
@@ -35,6 +46,24 @@ index 678e957..2bdc3f1 100644
  ]
  exclude = [
    "lib/llvm/lib/clang/**",
+diff --git a/compiler/pre_hook_amd-llvm.cmake b/compiler/pre_hook_amd-llvm.cmake
+index 411e4b595d8bba760a32dcc77a3a0e4e6b64bfb7..3e6db7e0c110216a91ca228c9eefa7259b982bca 100644
+--- a/compiler/pre_hook_amd-llvm.cmake
++++ b/compiler/pre_hook_amd-llvm.cmake
+@@ -34,10 +34,10 @@ else()
+   #    a different header path is taken.
+   set(LLVM_ENABLE_PROJECTS "clang;lld;clang-tools-extra;flang;mlir" CACHE STRING "Enable LLVM projects" FORCE)
+   set(LLVM_ENABLE_RUNTIMES "compiler-rt;libunwind;libcxx;libcxxabi;openmp;offload" CACHE STRING "Enabled runtimes" FORCE)
+-  # Now that the CIR build is default on, mlir objects get installed and exported in clang config.
+-  # TheRock explictly excludes llvm objects in artifact-amd-llvm.toml, which causes a failure
+-  # when the clang config is used as those files are not present. Disable their install.
+-  set(MLIR_INSTALL_AGGREGATE_OBJECTS OFF CACHE BOOL "Disable installation of MLIR aggregate object libraries" FORCE)
++  # FlyDSL needs MLIR aggregate objects to build its Python C API library.
++  # artifact-amd-llvm.toml packages these objects in the SDK development artifact.
++  # Force ON to update build directories previously configured with this disabled.
++  set(MLIR_INSTALL_AGGREGATE_OBJECTS ON CACHE BOOL "Install MLIR aggregate object libraries for FlyDSL" FORCE)
+   if("offload" IN_LIST LLVM_ENABLE_RUNTIMES)
+     set(OPENMP_ENABLE_LIBOMPTARGET ON)
+     set(LIBOMPTARGET_BUILD_DEVICE_FORTRT ON)
 -- 
 2.43.0
-
