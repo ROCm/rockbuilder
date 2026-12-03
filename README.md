@@ -188,12 +188,15 @@ update a `rocm_dev` symlink.
 
 ```ini
 [rocm_sdk]
-rocm_sdk_whl_server = ['https://rocm.nightlies.amd.com/v2/']
-rocm_sdk_whl_version = 7.13.0a20260501
+rocm_sdk_whl_server = ['https://nightly.repo.amd.com/rocm/whl-next/']
+rocm_sdk_whl_version = 10.3.0a20261203
 
 [build_targets]
 gpus = ['gfx90a']
 ```
+
+The nightly wheel index is shared across GPU targets. RockBuilder selects the
+matching device package, such as `rocm[libraries,devel,device-gfx90a]` here.
 
 **Use an existing ROCm SDK install**:
 
