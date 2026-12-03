@@ -9,6 +9,14 @@ jobs:
     steps:
       - name: checkout_code
         uses: actions/checkout@v4 # action to check out the repository
+      - name: setup_python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: git_config
+        run: |
+          git config --global user.name "rockbuilder"
+          git config --global user.email "rockbuilder@amd.com"
       - name: chmod_exec_bit
         run: chmod +x ./tests/test1_check_build_steps.sh # Replace with your script path
       - name: exec_test1
