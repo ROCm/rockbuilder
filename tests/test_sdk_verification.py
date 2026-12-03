@@ -168,6 +168,40 @@ class SdkVerificationTest(unittest.TestCase):
         )
         self.assertEqual(base_targets, "gfx1100")
 
+    def test_existing_sdk_home_wins_over_build_config(self):
+        sdk_home = "/opt/rcb/rocm_dev_10_3_0_0e4724d"
+        config_reader = mock.Mock()
+        config_reader.get_configured_and_existing_rocm_sdk_home.return_value = (
+            sdk_home
+        )
+        config_reader.get_rocm_sdk_build_config.return_value = "therock_retired"
+        config_reader.get_configured_gpu_list_str.return_value = "gfx90a"
+        app_manager = mock.Mock()
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                rockbuilder,
+                "get_rocm_sdk_env_variables",
+                return_value=[f"ROCM_HOME={sdk_home}"],
+            ) as inspect_sdk,
+            mock.patch.object(
+                rockbuilder,
+                "set_rocm_home_to_env_variables",
+            ) as use_sdk,
+            mock.patch.object(rockbuilder, "do_therock") as build_sdk,
+        ):
+            rockbuilder.verify_rocm_sdk_install(
+                config_reader,
+                app_manager,
+                Path("/workspace"),
+            )
+
+        inspect_sdk.assert_called_once_with(Path(sdk_home), False, False)
+        use_sdk.assert_called_once_with(sdk_home)
+        build_sdk.assert_not_called()
+        app_manager.get_rock_app_builder.assert_not_called()
+
     def test_disabled_sdk_check_allows_missing_config_reader(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

@@ -387,14 +387,14 @@ class RockProjectBuilder(configparser.ConfigParser):
         if not config.has_section(section):
             config.add_section(section)
         mutually_exclusive_keys = (
-            rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_ROCM_HOME,
+            rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_BUILD_DEPRECATED,
             rcb_const.RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_SERVER,
             rcb_const.RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_SERVER_DEPRECATED,
             rcb_const.RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_VERSION,
         )
         for config_key in mutually_exclusive_keys:
             config.remove_option(section, config_key)
-        config[section][rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_BUILD] = str(
+        config[section][rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_ROCM_HOME] = str(
             [self.resolved_rocm_sdk_install_dir.as_posix()]
         )
         config[section][rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG] = str(

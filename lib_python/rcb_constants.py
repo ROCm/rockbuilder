@@ -72,7 +72,7 @@ RCB__CFG__SECTION__BUILD_TARGETS             = "build_targets"
 RCB__CFG__SECTION__BUILD_OPTIONS             = "build_options"
 
 RCB__CFG__KEY__ROCM_SDK_FROM_ROCM_HOME       = "rocm_sdk_home"
-RCB__CFG__KEY__ROCM_SDK_FROM_BUILD           = "rocm_sdk_build"
+RCB__CFG__KEY__ROCM_SDK_FROM_BUILD_DEPRECATED = "rocm_sdk_build"
 RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG         = "rocm_sdk_build_config"
 RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_SERVER  = "rocm_sdk_whl_server"
 RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_SERVER_DEPRECATED  = "rocm_sdk_whl"

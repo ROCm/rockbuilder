@@ -225,6 +225,7 @@ class ConfigSelectionTest(unittest.TestCase):
             config_path.write_text(
                 "[rocm_sdk]\n"
                 "rocm_sdk_build_config = ['therock_dev']\n"
+                "rocm_sdk_home = ['/opt/rcb/rocm_dev_10_3_0_0e4724d']\n"
                 "\n"
                 "[build_targets]\n"
                 "gpus = ['gfx90a']\n",
@@ -243,6 +244,38 @@ class ConfigSelectionTest(unittest.TestCase):
             self.assertEqual(
                 config_reader.get_rocm_sdk_build_config(),
                 "therock_dev",
+            )
+            self.assertEqual(
+                config_reader.get_configured_and_existing_rocm_sdk_home(),
+                "/opt/rcb/rocm_dev_10_3_0_0e4724d",
+            )
+
+    def test_config_reader_accepts_legacy_build_path(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            sdk_path = temp_path / "rocm_dev"
+            config_path = temp_path / "rockbuilder.cfg"
+            config_path.write_text(
+                "[rocm_sdk]\n"
+                f"rocm_sdk_build = ['{sdk_path.as_posix()}']\n"
+                "\n"
+                "[build_targets]\n"
+                "gpus = ['gfx90a']\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(
+                rcb_const,
+                "get_rock_builder_config_file",
+                return_value=config_path,
+            ):
+                config_reader = RCBConfigReader(
+                    temp_path,
+                    temp_path / "build",
+                )
+
+            self.assertEqual(
+                config_reader.get_configured_and_existing_rocm_sdk_home(),
+                sdk_path.as_posix(),
             )
 
     def test_processes_selected_therock_build_variant(self):
@@ -457,7 +490,7 @@ class UiManagerRestoreTest(unittest.TestCase):
             build_items[1].get_name().endswith("/rocm_10_2_0")
         )
         self.assertTrue(
-            build_items[2].get_name().startswith("Build ROCm SDK dev: ")
+            build_items[2].get_name().startswith("Build ROCm SDK latest dev: ")
         )
         self.assertTrue(
             build_items[2].get_name().endswith(
@@ -553,8 +586,6 @@ class UiManagerRestoreTest(unittest.TestCase):
                 "[rocm_sdk]\n"
                 f"rocm_sdk_home = ['{sdk_path.as_posix()}']\n"
             )
-            unused_local_sdk.return_value = [sdk_path.resolve()]
-
             ui_manager = rockbuilder_cfg.UiManager(
                 FakeScreen(),
                 config,
@@ -622,7 +653,57 @@ class UiManagerRestoreTest(unittest.TestCase):
         "rockbuilder_cfg.discover_rocm_sdk_installs",
         return_value=[],
     )
-    def test_restores_saved_build_when_default_path_changes(
+    def test_restores_installed_sdk_before_its_build_config(
+        self,
+        local_sdk,
+    ):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            sdk_path = Path(temp_dir) / "rocm_dev_10_3_0_0e4724d"
+            (sdk_path / "bin").mkdir(parents=True)
+            (sdk_path / "lib").mkdir()
+            config = make_config(
+                "[rocm_sdk]\n"
+                "rocm_sdk_build_config = ['therock_dev']\n"
+                f"rocm_sdk_home = ['{sdk_path.as_posix()}']\n"
+            )
+
+            ui_manager = rockbuilder_cfg.UiManager(FakeScreen(), config)
+
+            selected_sdk = ui_manager.sdk_list.get_selected_item()
+            self.assertEqual(
+                selected_sdk.get_key(),
+                rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_ROCM_HOME,
+            )
+            self.assertEqual(selected_sdk.get_value(), sdk_path.as_posix())
+
+    @mock.patch(
+        "rockbuilder_cfg.discover_rocm_sdk_installs",
+        return_value=[],
+    )
+    def test_restores_build_config_when_installed_sdk_is_unavailable(
+        self,
+        unused_installs,
+    ):
+        config = make_config(
+            "[rocm_sdk]\n"
+            "rocm_sdk_build_config = ['therock_dev']\n"
+            "rocm_sdk_home = ['/missing/rocm_dev']\n"
+        )
+
+        ui_manager = rockbuilder_cfg.UiManager(FakeScreen(), config)
+
+        selected_sdk = ui_manager.sdk_list.get_selected_item()
+        self.assertEqual(
+            selected_sdk.get_key(),
+            rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG,
+        )
+        self.assertEqual(selected_sdk.get_value(), "therock_dev")
+
+    @mock.patch(
+        "rockbuilder_cfg.discover_rocm_sdk_installs",
+        return_value=[],
+    )
+    def test_restores_legacy_build_path(
         self,
         unused_local_sdk,
     ):
@@ -634,7 +715,6 @@ class UiManagerRestoreTest(unittest.TestCase):
                 "[rocm_sdk]\n"
                 f"rocm_sdk_build = ['{sdk_path.as_posix()}']\n"
             )
-            unused_local_sdk.return_value = [sdk_path.resolve()]
 
             ui_manager = rockbuilder_cfg.UiManager(
                 FakeScreen(),
@@ -666,7 +746,7 @@ class UiManagerRestoreTest(unittest.TestCase):
             "rocm_sdk_whl_version = saved-version\n"
             "\n"
             "[build_targets]\n"
-            "gpus = ['gfx90a']\n"
+            "gpus = ['gfx90a', 'gfx1100']\n"
         )
 
         ui_manager = rockbuilder_cfg.UiManager(FakeScreen(), config)
@@ -679,10 +759,30 @@ class UiManagerRestoreTest(unittest.TestCase):
         self.assertEqual(selected_sdk.extra_val, "saved-version")
         self.assertEqual(
             selected_sdk.get_name(),
-            f"Install ROCm SDK dev Python wheels: {server}",
+            f"Install ROCm SDK dev Python whl saved-version to venv: "
+            f"{server}",
         )
-        self.assertEqual(selected_values(ui_manager.gpu_list), ["gfx90a"])
-        self.assertFalse(ui_manager.gpu_list.multi_selection)
+        self.assertEqual(
+            selected_values(ui_manager.gpu_list),
+            ["gfx90a", "gfx1100"],
+        )
+        self.assertTrue(ui_manager.gpu_list.multi_selection)
+
+    @mock.patch(
+        "rockbuilder_cfg.discover_rocm_sdk_installs",
+        return_value=[],
+    )
+    def test_wheel_option_displays_default_version(self, unused_local_sdk):
+        ui_manager = rockbuilder_cfg.UiManager(FakeScreen(), make_config(""))
+        wheel_item = ui_manager.sdk_list.item_list[-1]
+
+        self.assertEqual(
+            wheel_item.get_name(),
+            "Install ROCm SDK dev Python whl "
+            f"{rcb_const.RCB__CFG__DEF__ROCM_SDK_PYTHON_WHEEL_VERSION} "
+            "to venv: "
+            f"{rcb_const.THEROCK_SDK__PYTHON_WHEEL_SERVER_URL}",
+        )
 
 
 class WizardNavigationTest(unittest.TestCase):
@@ -960,7 +1060,7 @@ class WizardNavigationTest(unittest.TestCase):
         "rockbuilder_cfg.discover_rocm_sdk_installs",
         return_value=[],
     )
-    def test_runtime_wheel_sdk_selection_uses_single_gpu_mode(
+    def test_runtime_wheel_sdk_selection_allows_multiple_gpus(
         self,
         unused_installs,
     ):
@@ -985,12 +1085,16 @@ class WizardNavigationTest(unittest.TestCase):
             selected_sdk.get_key(),
             rcb_const.RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_SERVER,
         )
-        self.assertFalse(ui_manager.gpu_list.multi_selection)
+        self.assertTrue(ui_manager.gpu_list.multi_selection)
         self.assertEqual(
             ui_manager.gpu_list.get_item(0).get_value(),
             "gfx906",
         )
-        self.assertEqual(selected_values(ui_manager.gpu_list), ["gfx1201"])
+        ui_manager.gpu_list.toggle_item_selection(2)
+        self.assertEqual(
+            selected_values(ui_manager.gpu_list),
+            ["gfx90a", "gfx1201"],
+        )
 
     @mock.patch(
         "rockbuilder_cfg.discover_rocm_sdk_installs",
