@@ -26,8 +26,6 @@ class RCBConfigReader(configparser.ConfigParser):
         # python wheel server url from where to install the wheels
         # if install from python wheels is selected
         self.rock_sdk_whl_url = None
-        # location where the therock build will install
-        self.rock_sdk_home_therock_build_dir = None
         self.rock_sdk_therock_build_config = None
         # location from where the existing rocm sdk install was found
         self.rock_sdk_home_existing_install_dir = None
@@ -77,12 +75,6 @@ class RCBConfigReader(configparser.ConfigParser):
                     self.rock_sdk_whl_url = get_config_value_from_one_element_list(self,
                                    rcb_const.RCB__CFG__SECTION__ROCM_SDK,
                                    rcb_const.RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_SERVER_DEPRECATED)
-                if self.has_option(rcb_const.RCB__CFG__SECTION__ROCM_SDK,
-                                   rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_BUILD):
-                    self.rock_sdk_home_therock_build_dir = get_config_value_from_one_element_list(self,
-                                   rcb_const.RCB__CFG__SECTION__ROCM_SDK,
-                                   rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_BUILD)
-                    self.rock_sdk_home_therock_build_dir = Path(self.rock_sdk_home_therock_build_dir).resolve().as_posix()
                 if self.has_option(
                     rcb_const.RCB__CFG__SECTION__ROCM_SDK,
                     rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG,
@@ -94,12 +86,24 @@ class RCBConfigReader(configparser.ConfigParser):
                             rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG,
                         )
                     )
-                if self.has_option(rcb_const.RCB__CFG__SECTION__ROCM_SDK,
-                                   rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_ROCM_HOME):
-                    self.rock_sdk_home_existing_install_dir = get_config_value_from_one_element_list(self,
-                                   rcb_const.RCB__CFG__SECTION__ROCM_SDK,
-                                   rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_ROCM_HOME)
-                    self.rock_sdk_home_existing_install_dir = Path(self.rock_sdk_home_existing_install_dir).resolve().as_posix()
+                sdk_section = rcb_const.RCB__CFG__SECTION__ROCM_SDK
+                home_key = rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_ROCM_HOME
+                legacy_key = (
+                    rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_BUILD_DEPRECATED
+                )
+                if self.has_option(sdk_section, home_key):
+                    configured_home_key = home_key
+                elif self.has_option(sdk_section, legacy_key):
+                    configured_home_key = legacy_key
+                else:
+                    configured_home_key = None
+                if configured_home_key:
+                    configured_home = get_config_value_from_one_element_list(
+                        self, sdk_section, configured_home_key
+                    )
+                    self.rock_sdk_home_existing_install_dir = (
+                        Path(configured_home).resolve().as_posix()
+                    )
             except PermissionError:
                 print("No permission to read configuration file:")
                 print("    " + str(self.fname))
@@ -178,14 +182,6 @@ class RCBConfigReader(configparser.ConfigParser):
 
     def get_configured_gpu_list(self):
         return self.gpu_target_list
-
-
-    def get_locally_build_rocm_sdk_home(self):
-        ret = None
-
-        if self.rock_sdk_home_therock_build_dir and self.gpu_target_list:
-            ret = self.rock_sdk_home_therock_build_dir
-        return ret
 
 
     def get_rocm_sdk_build_config(self):

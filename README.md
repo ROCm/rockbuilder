@@ -157,7 +157,7 @@ gpus = ['gfx90a']
 
 The 10.0 build uses `src_apps/therock_10_0`, `build/therock_10_0`, and installs
 to `/opt/rcb/rocm_10_0_0` when writable or `~/rcb/rocm_10_0_0` otherwise.
-RockBuilder adds the resolved `rocm_sdk_build` path after installation.
+RockBuilder adds the resolved `rocm_sdk_home` path after installation.
 
 To build TheRock `main`, use:
 
@@ -192,11 +192,12 @@ rocm_sdk_whl_server = ['https://nightly.repo.amd.com/rocm/whl-next/']
 rocm_sdk_whl_version = 10.3.0a20261203
 
 [build_targets]
-gpus = ['gfx90a']
+gpus = ['gfx90a', 'gfx1100']
 ```
 
-The nightly wheel index is shared across GPU targets. RockBuilder selects the
-matching device package, such as `rocm[libraries,devel,device-gfx90a]` here.
+The nightly wheel index is shared across GPU targets. RockBuilder installs
+the selected device packages together, for example
+`rocm[libraries,devel,device-gfx90a,device-gfx1100]`.
 
 **Use an existing ROCm SDK install**:
 

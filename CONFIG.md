@@ -121,13 +121,14 @@ installation:
 ```ini
 [rocm_sdk]
 rocm_sdk_build_config = ['therock_dev']
-rocm_sdk_build = ['/opt/rcb/rocm_dev_10_1_0_a1b2c3d']
+rocm_sdk_home = ['/opt/rcb/rocm_dev_10_1_0_a1b2c3d']
 ```
 
 The path is added after a successful installation. The configuration UI
 offers every valid SDK directory found directly below `/opt/rcb` and
 `~/rcb`, regardless of its directory name or install marker. A valid SDK
-specified by `ROCM_HOME` is also offered. Development installs are retained,
+specified by `ROCM_HOME` or `rocm_sdk_home` is also offered.
+Development installs are retained,
 and RockBuilder does not manage a stable symlink.
 
 ### Interactive Configuration Pages

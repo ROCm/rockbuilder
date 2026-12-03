@@ -538,6 +538,23 @@ class GpuSelectionList(BaseSelectionList):
 #
 # Existing SDKs are shown alongside available local build configurations.
 class SDKSelectionList(BaseSelectionList):
+    @staticmethod
+    def _wheel_selection_item(server_url, selected, version):
+        item = SelectionItem(
+            "",
+            rcb_const.RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_SERVER,
+            server_url,
+            selected,
+            rcb_const.RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_VERSION,
+            version,
+        )
+        item.name = lambda: (
+            "Install ROCm SDK dev Python whl "
+            f"{item.extra_val or 'latest available'} to venv: "
+            f"{item.get_value()}"
+        )
+        return item
+
     def __init__(self, stdscr):
         super().__init__(
             stdscr,
@@ -600,7 +617,7 @@ class SDKSelectionList(BaseSelectionList):
                 fallback=None,
             )
             if version == "main":
-                version_label = "dev"
+                version_label = "latest dev"
             elif install_basename and install_basename.startswith("rocm_"):
                 version_label = install_basename.removeprefix("rocm_").replace(
                     "_", "."
@@ -629,35 +646,59 @@ class SDKSelectionList(BaseSelectionList):
             def_sel = False
         # add an option/selection to use the rocm sdk that will be installed from the python wheel
         self.item_list.append(
-            SelectionItem(
-                "Install ROCm SDK dev Python wheels: " + whl_server_base_url,
-                rcb_const.RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_SERVER,
+            self._wheel_selection_item(
                 whl_server_base_url,
                 def_sel,
-                rcb_const.RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_VERSION,
-                rcb_const.RCB__CFG__DEF__ROCM_SDK_PYTHON_WHEEL_VERSION
+                rcb_const.RCB__CFG__DEF__ROCM_SDK_PYTHON_WHEEL_VERSION,
             )
         )
 
     def restore_selection(self, config):
-        restored_items = super().restore_selection(config)
-        if restored_items:
-            return restored_items
-
         section = self.get_config_header()
-        build_key = rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_BUILD
         home_key = rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_ROCM_HOME
-        if not config.has_option(section, build_key):
-            return []
+        build_key = rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_BUILD_DEPRECATED
+        build_config_key = rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG
 
-        configured_paths = parse_config_values(config.get(section, build_key))
-        for item in self.item_list:
-            is_existing_build = item.get_key() == home_key
-            if is_existing_build and str(item.get_value()) in configured_paths:
+        # Prefer a configured, installed SDK. Also accept the old
+        # rocm_sdk_build key until the configuration is saved again.
+        for configured_key in (home_key, build_key):
+            if not config.has_option(section, configured_key):
+                continue
+            for configured_path in parse_config_values(
+                config.get(section, configured_key)
+            ):
+                sdk_path = Path(configured_path).expanduser().resolve()
+                if not is_valid_rocm_home_path(sdk_path):
+                    continue
+                item = next(
+                    (
+                        candidate for candidate in self.item_list
+                        if candidate.get_key() == home_key
+                        and candidate.get_value() == sdk_path.as_posix()
+                    ),
+                    None,
+                )
+                if item is None:
+                    item = SelectionItem(
+                        f"Use ROCm SDK: {sdk_path.as_posix()}",
+                        home_key,
+                        sdk_path.as_posix(),
+                        False,
+                    )
+                    first_build_index = next(
+                        (
+                            index for index, candidate
+                            in enumerate(self.item_list)
+                            if candidate.get_key() == build_config_key
+                        ),
+                        len(self.item_list),
+                    )
+                    self.item_list.insert(first_build_index, item)
                 for candidate in self.item_list:
                     candidate.set_selected(candidate is item)
                 return [item]
-        return []
+
+        return super().restore_selection(config)
 
     # Override the default selection logic because we should only allow
     # one SDK to be selected at a time.
@@ -853,8 +894,8 @@ class UiManager:
         """Choose the compatible GPU list for the selected SDK.
 
         Example:
-            configure_gpu_list(wheel_sdk, False) selects wheel GPU
-            families and returns None.
+            configure_gpu_list(wheel_sdk, False) selects compatible
+            wheel GPU targets and returns None.
         """
         if sdk_item is None:
             ret = None
@@ -866,7 +907,7 @@ class UiManager:
                 self.gpu_list.set_item_list(
                     self.gpu_pip_wheel_list
                 )
-                self.gpu_list.set_multi_selection(False)
+                self.gpu_list.set_multi_selection(True)
                 self.gpu_list.set_xnack_modes_enabled(False)
             else:
                 self.gpu_list.set_item_list(

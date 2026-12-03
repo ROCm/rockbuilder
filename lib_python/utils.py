@@ -140,7 +140,7 @@ def printout_list_items(item_list):
 # python wheels based rocm sdk. This one has 'rocm-sdk' command
 # to query the gpu-list that are supported by the sdk
 def get_python_wheel_rocm_sdk_gpu_list_str() -> str:
-    # Run `rocm-sdk targets` to get the default architecture
+    # Run `rocm-sdk targets` to list installed device architectures.
     targets = _capture(
         [sys.executable, "-m", "rocm_sdk", "targets"], cwd=Path.cwd()
     )
@@ -149,9 +149,8 @@ def get_python_wheel_rocm_sdk_gpu_list_str() -> str:
         print("from python wheel install based rocm-sdk with command:")
         print("    rocm-sdk targets")
         return ""
-    # convert space-separated targets to semicolon separated list
-    # that can be used for most of the apps as a -DAMD_GPU_TARGETS parameter
-    return targets.replace(" ", ";")
+    # Convert all installed wheel targets to the build target format.
+    return ";".join(targets.split())
 
 
 # get list of GPU's that have been physically installed to computer
@@ -327,28 +326,31 @@ def get_rocm_home_from_python_wheel_rocm_sdk() -> Path:
     return ret
 
 
-def get_rocm_sdk_wheel_install_spec(server_url, gpu_target, version):
-    """Choose the package extras and index for the configured wheel layout."""
-    if not gpu_target:
-        raise ValueError("A GPU target is required for ROCm SDK wheels")
+def get_rocm_sdk_wheel_install_spec(server_url, gpu_targets, version):
+    """Choose device packages for every selected GPU from the wheel index."""
+    if isinstance(gpu_targets, str):
+        gpu_targets = [gpu_targets]
+    if not gpu_targets:
+        raise ValueError(
+            "At least one GPU target is required for ROCm SDK wheels"
+        )
 
-    server_url = server_url.rstrip("/") + "/"
-    if server_url.endswith(("/v2/", "/v2-staging/")):
-        # Legacy indexes contain one GPU family per subdirectory.
-        index_url = server_url + gpu_target
-        extras = "libraries,devel"
-    else:
-        # Current indexes select device code through a package extra.
+    device_extras = []
+    for gpu_target in gpu_targets:
         gpu_arch = gpu_target.split(":", 1)[0]
         if not gpu_arch.startswith("gfx") or not gpu_arch[3:].isalnum():
-            raise ValueError(f"Unsupported ROCm SDK wheel GPU target: {gpu_target}")
-        index_url = server_url
-        extras = f"libraries,devel,device-{gpu_arch}"
+            raise ValueError(
+                f"Unsupported ROCm SDK wheel GPU target: {gpu_target}"
+            )
+        device_extra = f"device-{gpu_arch}"
+        if device_extra not in device_extras:
+            device_extras.append(device_extra)
 
+    extras = ",".join(["libraries", "devel", *device_extras])
     package_spec = f"rocm[{extras}]"
     if version:
         package_spec += f"=={version}"
-    return package_spec, index_url
+    return package_spec, server_url.rstrip("/") + "/"
 
 
 # return path to rocm-sdk home if success
@@ -368,11 +370,13 @@ def install_rocm_sdk_from_python_wheels(rcb_cfg) -> str:
         whl_version = get_config_value(rcb_cfg,
                                    rcb_const.RCB__CFG__SECTION__ROCM_SDK,
                                    rcb_const.RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_VERSION)
-        gpu_target = get_config_value_from_one_element_list(rcb_cfg,
-                                   rcb_const.RCB__CFG__SECTION__BUILD_TARGETS,
-                                   rcb_const.RCB__CFG__KEY__GPUS)
+        gpu_targets = get_config_list_value_as_python_list(
+            rcb_cfg,
+            rcb_const.RCB__CFG__SECTION__BUILD_TARGETS,
+            rcb_const.RCB__CFG__KEY__GPUS,
+        )
         package_spec, whl_server_url_full = get_rocm_sdk_wheel_install_spec(
-            whl_server_url_base, gpu_target, whl_version
+            whl_server_url_base, gpu_targets, whl_version
         )
 
         rocm_sdk_CMD_UNINSTALL = (sys.executable +

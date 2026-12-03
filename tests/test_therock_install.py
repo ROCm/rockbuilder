@@ -213,6 +213,7 @@ class TheRockInstallPathResolutionTest(unittest.TestCase):
             config_path.write_text(
                 "[rocm_sdk]\n"
                 "rocm_sdk_home = ['/opt/other-rocm']\n"
+                "rocm_sdk_build = ['/opt/previous-rocm']\n"
                 "\n"
                 "[build_targets]\n"
                 "gpus = ['gfx90a']\n",
@@ -237,7 +238,7 @@ class TheRockInstallPathResolutionTest(unittest.TestCase):
             self.assertEqual(
                 config.get(
                     section,
-                    rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_BUILD,
+                    rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_ROCM_HOME,
                 ),
                 str([builder.resolved_rocm_sdk_install_dir.as_posix()]),
             )
@@ -251,7 +252,7 @@ class TheRockInstallPathResolutionTest(unittest.TestCase):
             self.assertFalse(
                 config.has_option(
                     section,
-                    rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_ROCM_HOME,
+                    rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_BUILD_DEPRECATED,
                 )
             )
             self.assertFalse(config_path.with_suffix(".tmp").exists())

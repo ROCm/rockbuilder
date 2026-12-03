@@ -764,10 +764,20 @@ def configure_gpu_targets_from_config(rcb_cfg_reader):
 def verify_rocm_sdk_install(rcb_cfg_reader, app_manager, rock_builder_home_dir):
     """Verify or build the configured ROCm SDK."""
     default_src_base_dir = rcb_const.get_app_src_base_dir()
-    rocm_home = rcb_cfg_reader.get_locally_build_rocm_sdk_home()
+    rocm_home = rcb_cfg_reader.get_configured_and_existing_rocm_sdk_home()
     build_config = rcb_cfg_reader.get_rocm_sdk_build_config()
-    if rocm_home and not build_config:
-        build_config = rcb_const.RCB__THEROCK_DEFAULT_CONFIG
+    if rocm_home:
+        installed_sdk = get_rocm_sdk_env_variables(
+            Path(rocm_home), False, False
+        )
+        if installed_sdk:
+            configure_gpu_targets_from_config(rcb_cfg_reader)
+            if build_config:
+                os.environ[
+                    rcb_const.RCB__ENV_VAR__ROCM_SDK_INSTALL_DIR
+                ] = rocm_home
+            set_rocm_home_to_env_variables(rocm_home)
+            return
     if build_config:
         if build_config not in rcb_const.RCB__THEROCK_CONFIGS:
             raise ValueError(
@@ -791,7 +801,7 @@ def verify_rocm_sdk_install(rcb_cfg_reader, app_manager, rock_builder_home_dir):
         if rocm_home:
             env_var_arr = get_rocm_sdk_env_variables(
                 Path(rocm_home),
-                True,
+                False,
                 False,
             )
         if env_var_arr:
