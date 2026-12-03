@@ -551,7 +551,7 @@ class SDKSelectionList(BaseSelectionList):
         if rocm_home:
             self.item_list.append(
                 SelectionItem(
-                    "ROCm SDK Specified by ROCM_HOME: "
+                    "Use ROCm SDK: "
                     + rocm_home.as_posix(),
                     rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_ROCM_HOME,
                     rocm_home.as_posix(),
@@ -568,7 +568,7 @@ class SDKSelectionList(BaseSelectionList):
                 continue
             self.item_list.append(
                 SelectionItem(
-                    "Existing ROCm SDK: "
+                    "Use ROCm SDK: "
                     + install_dir.as_posix(),
                     rcb_const.RCB__CFG__KEY__ROCM_SDK_FROM_ROCM_HOME,
                     install_dir.as_posix(),
@@ -600,17 +600,22 @@ class SDKSelectionList(BaseSelectionList):
                 fallback=None,
             )
             if version == "main":
-                version_label = "development main branch"
+                version_label = "dev"
             elif install_basename and install_basename.startswith("rocm_"):
                 version_label = install_basename.removeprefix("rocm_").replace(
                     "_", "."
                 )
             else:
                 version_label = version.removeprefix("release/therock-")
-            label = f"Build TheRock {version_label}"
-            if install_basename and "{" not in install_basename:
+            label = f"Build ROCm SDK {version_label}"
+            if install_basename:
+                display_basename = (
+                    install_basename
+                    .replace("{rocm_version}", "<version>")
+                    .replace("{git_hash}", "<git_hash>")
+                )
                 install_dir = rcb_const.get_therock_rocm_sdk_install_dir(
-                    install_dir_basename=install_basename
+                    install_dir_basename=display_basename
                 )
                 label += f": {install_dir.as_posix()}"
             self.item_list.append(
@@ -625,7 +630,7 @@ class SDKSelectionList(BaseSelectionList):
         # add an option/selection to use the rocm sdk that will be installed from the python wheel
         self.item_list.append(
             SelectionItem(
-                "ROCm SDK from Python Wheels Install: " + whl_server_base_url,
+                "Install ROCm SDK dev Python wheels: " + whl_server_base_url,
                 rcb_const.RCB__CFG__KEY__ROCM_SDK_PYTHON_WHEEL_SERVER,
                 whl_server_base_url,
                 def_sel,
