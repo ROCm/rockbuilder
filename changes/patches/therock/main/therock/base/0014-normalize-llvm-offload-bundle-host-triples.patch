@@ -1,61 +1,46 @@
-From 17b3777c562e0e9fc2fa7594f41d716cef23d23c Mon Sep 17 00:00:00 2001
+From 807e86ab93c330fe07e55d72d2c713ea086b3d53 Mon Sep 17 00:00:00 2001
 From: Mika Laitio <mika.laitio@amd.com>
-Date: Thu, 3 Sep 2026 16:03:59 -0700
-Subject: [PATCH] Add LLVM offload host triple fix
+Date: Wed, 2 Dec 2026 18:41:52 -0800
+Subject: [PATCH] Rebase LLVM offload host triple normalization for TheRock
+ main
 
-- Fix the "host-x86_64-mageia-linux" case by
-  ensuring that this three-component host triple
-  produces the four-component host triple
-  "host-x86_64-mageia-linux-unknown".
-- Do not change LLVM's compiler target to
-  "x86_64-mageia-linux-gnu"; that would break GCC
-  header and compiler runtime lookup.
-- Keep the compiler target as
-  "x86_64-mageia-linux" and normalize only its
-  representation in the offload bundle.
-- Add the fix as an amd-mainline LLVM patch with a
-  regression test for the Mageia triple.
-
-Tools used:
-- Codex: GPT-5
+Keep the Mageia host triple regression fix on the LLVM revision pinned by current TheRock main.
 
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
- ...normalize-offload-bundle-host-triples.patch | 69 ++++++++++++++++++
- 1 file changed, 69 insertions(+)
+ ...ormalize-offload-bundle-host-triples.patch | 62 +++++++++++++++++++
+ 1 file changed, 62 insertions(+)
  create mode 100644 patches/amd-mainline/llvm-project/0001-normalize-offload-bundle-host-triples.patch
 
+diff --git a/patches/amd-mainline/llvm-project/0001-normalize-offload-bundle-host-triples.patch b/patches/amd-mainline/llvm-project/0001-normalize-offload-bundle-host-triples.patch
+new file mode 100644
+index 0000000..f947839
 --- /dev/null
 +++ b/patches/amd-mainline/llvm-project/0001-normalize-offload-bundle-host-triples.patch
-@@ -0,0 +1,69 @@
-+From 28f92a5332630302733e68aab44d829239aa8d73 Mon Sep 17 00:00:00 2001
+@@ -0,0 +1,62 @@
++From ba230466b1824fb9099412b007594cce6e172b34 Mon Sep 17 00:00:00 2001
 +From: Mika Laitio <mika.laitio@amd.com>
-+Date: Thu, 3 Sep 2026 16:03:59 -0700
-+Subject: [PATCH] Normalize offload bundle host
-+ triples
++Date: Wed, 2 Dec 2026 18:34:08 -0800
++Subject: [PATCH] Normalize offload bundle host triples
 +
-+- Fix the "host-x86_64-mageia-linux" case by
-+  ensuring that this three-component host triple
-+  produces the four-component host triple
-+  "host-x86_64-mageia-linux-unknown".
-+- Do not change LLVM's compiler target to
-+  "x86_64-mageia-linux-gnu"; that would break GCC
-+  header and compiler runtime lookup.
-+- Keep the compiler target as
-+  "x86_64-mageia-linux" and normalize only its
-+  representation in the offload bundle.
-+- Add a regression test for the Mageia triple.
++Represent three-component host triples with four
++components in clang-linker-wrapper's offload bundle.
++Keep the compiler target unchanged so Mageia GCC
++headers and runtime libraries still resolve.
 +
-+Tools used:
-+- Codex: GPT-5
++Rebase the fix and its regression test on current
++amd-llvm main.
 +
 +Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 +---
 + .../linker-wrapper-host-triple.c               | 18 ++++++++++++++++++
-+ .../clang-linker-wrapper/ClangLinkerWrapper.cpp | 12 ++++++++++--
-+ 2 files changed, 28 insertions(+), 2 deletions(-)
++ .../ClangLinkerWrapper.cpp                     |  7 +++++--
++ 2 files changed, 23 insertions(+), 2 deletions(-)
 + create mode 100644 clang/test/OffloadTools/clang-linker-wrapper/linker-wrapper-host-triple.c
 +
++diff --git a/clang/test/OffloadTools/clang-linker-wrapper/linker-wrapper-host-triple.c b/clang/test/OffloadTools/clang-linker-wrapper/linker-wrapper-host-triple.c
++new file mode 100644
++index 0000000..decb2bb
 +--- /dev/null
 ++++ b/clang/test/OffloadTools/clang-linker-wrapper/linker-wrapper-host-triple.c
 +@@ -0,0 +1,18 @@
@@ -77,23 +62,24 @@ Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ++// CHECK-SAME: hip-amdgcn-amd-amdhsa--gfx90a
 ++
 ++int main() { return 0; }
++diff --git a/clang/tools/clang-linker-wrapper/ClangLinkerWrapper.cpp b/clang/tools/clang-linker-wrapper/ClangLinkerWrapper.cpp
++index e869549..622be3d 100644
 +--- a/clang/tools/clang-linker-wrapper/ClangLinkerWrapper.cpp
 ++++ b/clang/tools/clang-linker-wrapper/ClangLinkerWrapper.cpp
-+@@ -471,7 +471,15 @@ fatbinary(ArrayRef<std::tuple<StringRef, StringRef, StringRef>> InputFiles,
++@@ -462,8 +462,11 @@ fatbinary(ArrayRef<std::tuple<StringRef, StringRef, StringRef>> InputFiles,
++ 
 +   llvm::Triple HostTriple(
 +       Args.getLastArgValue(OPT_host_triple_EQ, sys::getDefaultTargetTriple()));
 +-  SmallVector<StringRef> Targets = {
 +-      Saver.save("-targets=host-" + HostTriple.normalize())};
-++  // This fixes the "host-x86_64-mageia-linux" case by ensuring that this
-++  // three-component host triple produces the four-component host triple
-++  // "host-x86_64-mageia-linux-unknown". The LLVM compiler target cannot be
-++  // changed to "x86_64-mageia-linux-gnu" because that would break GCC header
-++  // and compiler runtime lookup. Keep the compiler target as
-++  // "x86_64-mageia-linux" and normalize only its representation in the
-++  // offload bundle.
+++  // Normalize only the bundle's host target. Changing the compiler target
+++  // would break GCC header and runtime lookup on three-component triples.
 ++  SmallVector<StringRef> Targets = {Saver.save(
 ++      "-targets=host-" +
 ++      HostTriple.normalize(llvm::Triple::CanonicalForm::FOUR_IDENT))};
 +   for (const auto &[File, TripleRef, Arch] : InputFiles) {
 +     std::string NormalizedTriple =
-+         normalizeForBundler(Triple(TripleRef), !Arch.empty());
++         clang::normalizeForBundler(Triple(TripleRef), Arch);
+-- 
+2.43.0
+
