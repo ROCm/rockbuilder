@@ -731,37 +731,6 @@ class UiManager:
         # init curses based display to show text based ui
         self.stdscr.clear()
 
-        self.gpu_pip_wheel_list = []
-        self.gpu_pip_wheel_list.append(
-            SelectionItem("gfx101X-dgpu", key_name_gpus, "gfx101X-dgpu", False)
-        )
-        self.gpu_pip_wheel_list.append(
-            SelectionItem("gfx103X-dgpu", key_name_gpus, "gfx103X-dgpu", False)
-        )
-        self.gpu_pip_wheel_list.append(
-            SelectionItem("gfx110X-all", key_name_gpus, "gfx110X-all", False)
-        )
-        self.gpu_pip_wheel_list.append(SelectionItem("gfx1150", key_name_gpus, "gfx1150", False))
-        self.gpu_pip_wheel_list.append(SelectionItem("gfx1151", key_name_gpus, "gfx1151", False))
-        self.gpu_pip_wheel_list.append(
-            SelectionItem("gfx120X-all", key_name_gpus, "gfx120X-all", True)
-        )
-        self.gpu_pip_wheel_list.append(
-            SelectionItem("gfx906", key_name_gpus, "gfx906", False)
-        )
-        self.gpu_pip_wheel_list.append(
-            SelectionItem("gfx908", key_name_gpus, "gfx908", False)
-        )
-        self.gpu_pip_wheel_list.append(
-            SelectionItem("gfx90a", key_name_gpus, "gfx90a", False)
-        )
-        self.gpu_pip_wheel_list.append(
-            SelectionItem("gfx94X-dcgpu", key_name_gpus, "gfx94X-dcgpu", False)
-        )
-        self.gpu_pip_wheel_list.append(
-            SelectionItem("gfx950-dcgpu", key_name_gpus, "gfx950-dcgpu", False)
-        )
-
         self.gpu_build_target_list = []
         self.gpu_build_target_list.append(SelectionItem("Radeon VII/MI50/Vega20 (gfx906)", key_name_gpus, "gfx906", False))
         self.gpu_build_target_list.append(SelectionItem("MI100 (gfx908)", key_name_gpus, "gfx908", False))
@@ -782,6 +751,13 @@ class UiManager:
         self.gpu_build_target_list.append(SelectionItem("8040S/8050S/8060S iGPU/Strix Halo (gfx1151)", key_name_gpus, "gfx1151", False))
         self.gpu_build_target_list.append(SelectionItem("RX 9060/RX 9060 XT (gfx1200)", key_name_gpus, "gfx1200", False))
         self.gpu_build_target_list.append(SelectionItem("RX 9070/RX 9070 XT (gfx1201)", key_name_gpus, "gfx1201", False))
+        self.gpu_pip_wheel_list = [
+            SelectionItem(
+                item.get_name(), key_name_gpus, item.get_value(),
+                item.get_value() == "gfx1201"
+            )
+            for item in self.gpu_build_target_list
+        ]
 
         self.sdk_list = SDKSelectionList(stdscr)
         self.gpu_list = GpuSelectionList(stdscr)

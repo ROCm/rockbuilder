@@ -976,8 +976,9 @@ class WizardNavigationTest(unittest.TestCase):
         self.assertFalse(ui_manager.gpu_list.multi_selection)
         self.assertEqual(
             ui_manager.gpu_list.get_item(0).get_value(),
-            "gfx101X-dgpu",
+            "gfx906",
         )
+        self.assertEqual(selected_values(ui_manager.gpu_list), ["gfx1201"])
 
     @mock.patch(
         "rockbuilder_cfg.discover_rocm_sdk_installs",

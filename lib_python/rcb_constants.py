@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 
 RCB__VERSION                                 = "2026-04-13_01"
-RCB__CFG__DEF__ROCM_SDK_PYTHON_WHEEL_VERSION = "7.13.0a20260501"
+RCB__CFG__DEF__ROCM_SDK_PYTHON_WHEEL_VERSION = "10.3.0a20261203"
 
 RCB__ENV_VAR__ROCM_SDK_DEVICE_LIB_PATH       = "DEVICE_LIB_PATH"
 RCB__ENV_VAR__ROCM_SDK_HIP_DEVICE_LIB_PATH   = "HIP_DEVICE_LIB_PATH"
@@ -142,7 +142,7 @@ RCB_CALLBACK__DELETE_APP_SRC_SUBDIR              = "RCB_CALLBACK__DELETE_APP_SRC
 RCB_CALLBACK__RESET_APP_SRC_REPOSITORY           = "RCB_CALLBACK__RESET_APP_SRC_REPOSITORY"
 
 THEROCK_SDK__ROCM_HOME_INSTALL_PARENT            = Path("/opt/rcb")
-THEROCK_SDK__PYTHON_WHEEL_SERVER_URL             = "https://rocm.nightlies.amd.com/v2/"
+THEROCK_SDK__PYTHON_WHEEL_SERVER_URL             = "https://nightly.repo.amd.com/rocm/whl-next/"
 
 def get_therock_rocm_sdk_install_dir(
     preferred_parent=THEROCK_SDK__ROCM_HOME_INSTALL_PARENT,
