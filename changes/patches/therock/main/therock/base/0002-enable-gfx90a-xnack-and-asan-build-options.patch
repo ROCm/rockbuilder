@@ -1,32 +1,32 @@
-From f80939ad28d4ce284dd463745dd7af2c6d8a70e2 Mon Sep 17 00:00:00 2001
+From 6791f17d1462617a6929c51a9c6ec18e439cd475 Mon Sep 17 00:00:00 2001
 From: Mika Laitio <mika.laitio@amd.com>
-Date: Mon, 23 Mar 2026 11:59:48 -0700
-Subject: [PATCH 02/12] enable gfx90a xnack+
- and asan build options
+Date: Wed, 2 Dec 2026 18:22:31 -0800
+Subject: [PATCH] Enable explicit XNACK targets and ASAN on TheRock main
 
-- Register XNACK- and XNACK+ target IDs used by
-  the RockBuilder configuration wizard.
-- Keep explicit variants out of broad target
-  families so family builds do not gain variants.
-- Preserve project exclusions used by gfx908 and
-  gfx90a for their explicit variants.
-- Extend explicit XNACK and full ASAN support to
-  gfx906.
+Register explicit XNACK variants for gfx906, gfx908,
+gfx90a, gfx942, and gfx950 without adding variants to
+the broad target families. Preserve the project
+exclusions for those targets.
+
+Enable gfx906 and gfx90a XNACK targets in full ASAN
+builds. Current main already handles gfx90a in the
+sanitizer expression, so extend that expression to
+gfx906 while retaining upstream HIP architecture setup.
 
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
- cmake/therock_amdgpu_targets.cmake | 47 ++++++++++++++++++++++++++++++++++++++
- cmake/therock_sanitizers.cmake     | 4 ++--
+ cmake/therock_amdgpu_targets.cmake | 47 ++++++++++++++++++++++++++++++
+ cmake/therock_sanitizers.cmake     |  4 +--
  2 files changed, 49 insertions(+), 2 deletions(-)
 
 diff --git a/cmake/therock_amdgpu_targets.cmake b/cmake/therock_amdgpu_targets.cmake
-index d2db1b3..50c7aaf 100644
+index 9ca7839..d39c6e0 100644
 --- a/cmake/therock_amdgpu_targets.cmake
 +++ b/cmake/therock_amdgpu_targets.cmake
 @@ -77,24 +77,71 @@ therock_add_amdgpu_target(gfx906 "Radeon VII / MI50 CDNA" FAMILY dgpu-all gfx906
      rocprofiler-compute # https://github.com/ROCm/TheRock/issues/2892
  )
-
+ 
 +# Explicit gfx906 XNACK targets.
 +therock_add_amdgpu_target(gfx906:xnack- "Radeon VII / MI50 CDNA"
 +  EXCLUDE_TARGET_PROJECTS
@@ -68,7 +68,7 @@ index d2db1b3..50c7aaf 100644
    EXCLUDE_TARGET_PROJECTS
      hipSPARSELt # https://github.com/ROCm/TheRock/issues/2042
  )
-
+ 
 +therock_add_amdgpu_target(gfx90a:xnack- "MI210/250 CDNA"
 +  EXCLUDE_TARGET_PROJECTS
 +    hipSPARSELt # https://github.com/ROCm/TheRock/issues/2042
@@ -88,7 +88,7 @@ index d2db1b3..50c7aaf 100644
 +
  # gfx950
  therock_add_amdgpu_target(gfx950 "MI350X/MI355X CDNA" FAMILY dcgpu-all gfx950-all gfx950-dcgpu)
-
+ 
 +therock_add_amdgpu_target(gfx950:xnack- "MI350X/MI355X CDNA")
 +therock_add_amdgpu_target(gfx950:xnack+ "MI350X/MI355X CDNA")
 +
@@ -96,10 +96,10 @@ index d2db1b3..50c7aaf 100644
  therock_add_amdgpu_target(gfx1010 "AMD RX 5700" FAMILY dgpu-all gfx101X-all gfx101X-dgpu
    EXCLUDE_TARGET_PROJECTS
 diff --git a/cmake/therock_sanitizers.cmake b/cmake/therock_sanitizers.cmake
-index 6caeb88..14fe509 100644
+index a9ea686..4d3aee5 100644
 --- a/cmake/therock_sanitizers.cmake
 +++ b/cmake/therock_sanitizers.cmake
-@@ -29,7 +29,7 @@ function(therock_sanitizer_configure
+@@ -34,7 +34,7 @@ function(therock_sanitizer_configure
    endif()
  
    # Our own toolchains get ASAN enabled consistently.
@@ -108,12 +108,15 @@ index 6caeb88..14fe509 100644
    # HOST_ASAN: Host-only address sanitizer (no device-side instrumentation)
    # TSAN: Thread sanitizer.
    set(_stanza)
-@@ -87,7 +87,7 @@ function(therock_sanitizer_configure
+@@ -106,7 +106,7 @@ function(therock_sanitizer_configure
      # Device-side instrumentation: applied for full ASAN and TSAN, not HOST_ASAN.
      # Filter GPU_TARGETS to enable xnack+ mode only for gfx targets that support it.
      if(_sanitizer STREQUAL "ASAN" OR _sanitizer STREQUAL "TSAN")
--      string(APPEND _stanza "list(TRANSFORM GPU_TARGETS REPLACE \"^(gfx942|gfx950)$\" \"\\\\1:xnack+\")\n")
+-      string(APPEND _stanza "list(TRANSFORM GPU_TARGETS REPLACE \"^(gfx90a|gfx942|gfx950)$\" \"\\\\1:xnack+\")\n")
 +      string(APPEND _stanza "list(TRANSFORM GPU_TARGETS REPLACE \"^(gfx906|gfx90a|gfx942|gfx950)$\" \"\\\\1:xnack+\")\n")
        string(APPEND _stanza "set(AMDGPU_TARGETS \"\${GPU_TARGETS}\")\n")
+       string(APPEND _stanza "set(CMAKE_HIP_ARCHITECTURES \"\${GPU_TARGETS}\")\n")
        string(APPEND _stanza "message(STATUS \"Override ${_sanitizer} GPU_TARGETS = \${GPU_TARGETS}\")\n")
-     else()
+-- 
+2.43.0
+

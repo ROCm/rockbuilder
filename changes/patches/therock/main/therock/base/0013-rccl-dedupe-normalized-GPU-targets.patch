@@ -1,79 +1,80 @@
-From 14c674da574025fe6443da595a9bc6e5b3565be3 Mon Sep 17 00:00:00 2001
+From b5f9d99d601e9658956f0aad6b328afb9dfb5366 Mon Sep 17 00:00:00 2001
 From: Mika Laitio <mika.laitio@amd.com>
-Date: Tue, 1 Sep 2026 17:36:14 -0700
-Subject: [PATCH] rccl dedupe normalized GPU targets
+Date: Wed, 2 Dec 2026 18:53:30 -0800
+Subject: [PATCH] Deduplicate RCCL processor targets on TheRock main
 
-- Add an amd-mainline RCCL patch that removes
-  duplicate base architectures after stripping target
-  feature qualifiers.
-- TheRock test targets include both gfx90a:xnack-
-  and gfx90a:xnack+, which normalize to gfx90a and
-  previously created duplicate RCCL CMake targets.
-- Rebuild offload architecture flags from the
-  deduplicated target list.
-
-Tools used:
-- GPT: 5.6 Sol
+Port the 10.2 RCCL duplicate target fix to the current device linker parser. Keep the first full target ID and matching offload flag for each bare processor.
 
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
- ...0-rccl-dedupe-normalized-GPU-targets.patch | 48 +++++++++++++++++++
- 1 file changed, 48 insertions(+)
+ ...0-rccl-dedupe-normalized-GPU-targets.patch | 58 +++++++++++++++++++
+ 1 file changed, 58 insertions(+)
  create mode 100644 patches/amd-mainline/rocm-systems/0010-rccl-dedupe-normalized-GPU-targets.patch
 
 diff --git a/patches/amd-mainline/rocm-systems/0010-rccl-dedupe-normalized-GPU-targets.patch b/patches/amd-mainline/rocm-systems/0010-rccl-dedupe-normalized-GPU-targets.patch
 new file mode 100644
-index 0000000..c032d37
+index 0000000..3feb0e6
 --- /dev/null
 +++ b/patches/amd-mainline/rocm-systems/0010-rccl-dedupe-normalized-GPU-targets.patch
-@@ -0,0 +1,48 @@
-+From 279e56a8cd004792c49687eef777c435a13db0ee Mon Sep 17 00:00:00 2001
+@@ -0,0 +1,58 @@
++From f452788cff094c65e498f5dee8058615ed3af3c8 Mon Sep 17 00:00:00 2001
 +From: Mika Laitio <mika.laitio@amd.com>
-+Date: Tue, 1 Sep 2026 17:35:16 -0700
-+Subject: [PATCH] rccl dedupe normalized GPU targets
++Date: Wed, 2 Dec 2026 18:52:57 -0800
++Subject: [PATCH] Deduplicate RCCL GPU targets by processor
 +
-+- RCCL strips target feature qualifiers before
-+  creating device libraries.
-+- Both gfx90a:xnack- and gfx90a:xnack+ become
-+  gfx90a, which previously produced duplicate CMake
-+  target names.
-+- Remove duplicate normalized targets before
-+  constructing offload architecture flags.
-+
-+Tools used:
-+- GPT: 5.6 Sol
++The device linker names its CMake targets by bare processor. When XNACK variants of the same processor are listed together, keep the first target ID and its matching offload flag. This avoids duplicate targets without mixing flags from different variants.
 +
 +Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 +---
-+ projects/rccl/cmake/DeviceLinker.cmake | 11 ++++++++++-
-+ 1 file changed, 10 insertions(+), 1 deletion(-)
++ projects/rccl/cmake/DeviceLinkerTargets.cmake | 23 +++++++------------
++ 1 file changed, 8 insertions(+), 15 deletions(-)
 +
-+diff --git a/projects/rccl/cmake/DeviceLinker.cmake b/projects/rccl/cmake/DeviceLinker.cmake
-+index 966fb49d21..3e71b4875a 100644
-+--- a/projects/rccl/cmake/DeviceLinker.cmake
-++++ b/projects/rccl/cmake/DeviceLinker.cmake
-+@@ -89,10 +89,19 @@ message(STATUS "Device Linker: inherited compile options: ${DL_INHERITED_FLAGS}"
-+ # Parse GPU_TARGETS: strip target features, build offload-arch flag list
-+ # ---------------------------------------------------------------------------
-+ set(DL_GPU_TARGETS "")
-+-set(DL_OFFLOAD_ARCH_FLAGS "")
-+ foreach(_gpu_raw ${GPU_TARGETS})
-+   string(REGEX REPLACE ":.*" "" _gpu "${_gpu_raw}")
-+   list(APPEND DL_GPU_TARGETS "${_gpu}")
-++endforeach()
-++
-++# Feature-qualified targets normalize to the same base architecture. For
-++# example, gfx90a:xnack-;gfx90a:xnack+ becomes gfx90a;gfx90a. Remove duplicates
-++# before creating rccl_device_<target> libraries to avoid duplicate CMake
-++# target names.
-++list(REMOVE_DUPLICATES DL_GPU_TARGETS)
-++
-++set(DL_OFFLOAD_ARCH_FLAGS "")
-++foreach(_gpu ${DL_GPU_TARGETS})
-+   list(APPEND DL_OFFLOAD_ARCH_FLAGS "--offload-arch=${_gpu}")
-+ endforeach()
-+ message(STATUS "Device Linker: GPU targets = ${DL_GPU_TARGETS}")
-+--
-+2.43.0
---
++diff --git a/projects/rccl/cmake/DeviceLinkerTargets.cmake b/projects/rccl/cmake/DeviceLinkerTargets.cmake
++index bfa0402..30bd172 100644
++--- a/projects/rccl/cmake/DeviceLinkerTargets.cmake
+++++ b/projects/rccl/cmake/DeviceLinkerTargets.cmake
++@@ -10,8 +10,8 @@
++ #
++ # Sets, in the caller's scope:
++ #   <BARE_VAR>          bare processor names, in input order
++-#   <FLAGS_VAR>         one --offload-arch=<target id> per entry
++-#   <ID_PREFIX><bare>   the full target ID for that processor
+++#   <FLAGS_VAR>         one --offload-arch=<target id> per unique processor
+++#   <ID_PREFIX><bare>   the first full target ID for that processor
++ function(dl_parse_gpu_targets)
++   cmake_parse_arguments(P "" "BARE_VAR;FLAGS_VAR;ID_PREFIX" "TARGETS" ${ARGN})
++ 
++@@ -19,24 +19,17 @@ function(dl_parse_gpu_targets)
++   set(_flags "")
++   foreach(_gpu_raw ${P_TARGETS})
++     string(REGEX REPLACE ":.*" "" _gpu "${_gpu_raw}")
+++    # The device linker keys targets and output directories on the bare
+++    # processor name. Keep the first full target ID for each processor so
+++    # its offload flag and target ID stay in sync.
+++    if(_gpu IN_LIST _bare)
+++      continue()
+++    endif()
++     list(APPEND _bare "${_gpu}")
++     list(APPEND _flags "--offload-arch=${_gpu_raw}")
++     set(${P_ID_PREFIX}${_gpu} "${_gpu_raw}" PARENT_SCOPE)
++   endforeach()
++ 
++-  # We allow only one target ID for a given processor.
++-  set(_unique "${_bare}")
++-  list(REMOVE_DUPLICATES _unique)
++-  list(LENGTH _bare _n_all)
++-  list(LENGTH _unique _n_unique)
++-  if(NOT _n_all EQUAL _n_unique)
++-    message(FATAL_ERROR
++-      "GPU_TARGETS names more than one target ID for the same processor: "
++-      "${P_TARGETS}. The device linker keys its CMake targets and output "
++-      "directories on the bare processor name, so it can build only one "
++-      "variant of each. Choose one per processor.")
++-  endif()
++-
++   set(${P_BARE_VAR} "${_bare}" PARENT_SCOPE)
++   set(${P_FLAGS_VAR} "${_flags}" PARENT_SCOPE)
++ endfunction()
+-- 
 2.43.0
+
