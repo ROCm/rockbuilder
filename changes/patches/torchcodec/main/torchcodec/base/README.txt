@@ -212,3 +212,30 @@ byte-for-byte. Newer nightly runtime remains untested. HEVC/AV1 alignment guards
 remain; this does not fix the installed-stack 1080p display-cropping limitation.
 This checkout's default nightly config still leaves VAAPI/HIP disabled; enable
 both backends and the matching HIP architecture flags as in the saved build script.
+
+
+0010-add-audio-and-stream-handling-to-gpu-transcoding.patch
+  Add explicit audio copy/encode, subtitle copy, selected attachments and
+  descriptive container/stream/chapter metadata preservation to direct GPU
+  transcoding. One common rational timeline retains relative starts and codec
+  preroll; automatic muxer timestamp shifts are disabled to keep chapters aligned.
+  Compressed packet copying does not decode audio. Audio re-encoding uses CPU
+  decode/resampling/FIFO/encoding while video stays in the VAAPI/HIP YUV path.
+  Expose codec/rate/channels/bitrate and absolute stream selections, with bounded
+  leading compressed buffering. Preserve compatible sample formats and FLAC
+  integer precision through24bits; require canonical channel layouts (infer only
+  unspecified mono/stereo), continuous timestamps and fixed audio formats.
+  Reject incompatible containers, missing timing, internal gaps/overlaps and
+  ambiguous surround layout. No implicit shortest trim, cover-art/extra-video
+  copy, subtitle conversion, or automatic gap filling. Metadata remains dependent
+  on container capabilities. Keep all prior HEVC/AV1 dimension/HDR restrictions.
+  All ten patches apply on tested31c3b0b and nightly5d9dc35. Runtime uses31c3b0b,
+  FFmpeg6.1.1 and matching rebuilt torch; newer nightly was not built/tested.
+  New37 audio/stream tests pass on each GPU (W7900/gfx1100, MI210/gfx90a).
+  Prior regressions:472 GPU0 pass;468 GPU1 pass/4 unsupported AV1 skips;
+  59 CPU transform/metadata and13 CPU audio/mux encoder tests pass.
+  Exact tested tree673064475306c4211b27f23e483d19ecd3c2cfbb. res_7 records wheel,
+  input/output media, commands, logs, patches and a small720p stream-policy
+  benchmark; it is not the res_1/res_4 full regression throughput matrix.
+  See tools/vaapi/README.md and work/build_streams.sh in the saved sources/results.
+  Patches are integrated here; nightly config still defaults VAAPI/HIP OFF.
