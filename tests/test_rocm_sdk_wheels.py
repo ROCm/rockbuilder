@@ -86,6 +86,30 @@ class RocmSdkWheelInstallSpecTest(unittest.TestCase):
         )
         self.assertEqual(run_command.call_count, 3)
 
+    def test_pip_command_expands_configured_environment_variable(self):
+        with (
+            mock.patch.dict(
+                utils.os.environ,
+                {"RCB_TEST_WHEEL_INDEX": "https://example.com/wheels/"},
+            ),
+            mock.patch.object(
+                utils.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout=None),
+            ) as run_command,
+        ):
+            result = utils.exec_subprocess_cmd(
+                ["python", "-m", "pip", "--index-url", "${RCB_TEST_WHEEL_INDEX}"],
+                ".",
+            )
+
+        self.assertTrue(result)
+        self.assertEqual(
+            run_command.call_args.args[0][-1],
+            "https://example.com/wheels/",
+        )
+        self.assertFalse(run_command.call_args.kwargs["shell"])
+
     def test_installed_target_output_accepts_multiple_lines(self):
         with mock.patch.object(
             utils, "_capture", return_value="gfx90a gfx1100\n"
