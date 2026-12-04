@@ -1,0 +1,628 @@
+From 331ef1e5e76ea7fcc824323eb43ee19f3bb4cdfd Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Fri, 4 Dec 2026 04:06:41 -0800
+Subject: [PATCH] Add aspect resizing and pixel-shape
+ handling
+
+- Add ResizeAspect fit/letterbox and fill/center-crop
+  policies with exact output size and antialiased
+  bilinear RGB interpolation. Add black GPU padding.
+- Resolve auto pixel shape from FFmpeg metadata,
+  including container SAR absent from codecpar.
+  Accept explicit positive rational overrides and
+  emit square-pixel output after aspect resizing.
+- Track pixel shape through crop/rotation/resize;
+  invert it for quarter-turns. Match native metadata
+  rotation rounding, including half-angle ties.
+  Keep ordinary Resize stretching unchanged.
+- Add explicit right-angle Rotate in list order
+  after automatic metadata rotation. Reuse existing
+  CPU/GPU primitives and validate planned dimensions.
+  Do not mutate reused Python transform objects.
+- Validate62 new geometry/metadata cases per GPU
+  and59 upstream CPU transform/metadata cases in the
+  complete tested series. Cover odd source shapes,
+  P010 precision, fit/fill bounds, bars, pixel shape,
+  rotation order, stream/lifetime and invalid input.
+- Keep coded RGB interpolation explicit: no hidden
+  HDR linearization, tone mapping or arbitrary-angle
+  rotation. Integer grids approximate display aspect
+  to available pixels; dynamic formats stay guarded.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ src/torchcodec/_core/Metadata.cpp             |   4 +-
+ src/torchcodec/_core/Transform.cpp            |  20 ++
+ src/torchcodec/_core/Transform.h              |  19 ++
+ .../_core/VaapiHipDeviceInterface.cpp         |  11 +-
+ src/torchcodec/_core/_decoder_utils.py        |   2 +
+ src/torchcodec/_core/custom_ops.cpp           |  11 ++
+ src/torchcodec/transforms/__init__.py         |   2 +
+ .../transforms/_decoder_transforms.py         | 113 +++++++++++
+ test/test_vaapi_hip_aspect.py                 | 186 ++++++++++++++++++
+ tools/vaapi/README.md                         |  43 ++++
+ 10 files changed, 409 insertions(+), 2 deletions(-)
+ create mode 100644 test/test_vaapi_hip_aspect.py
+
+diff --git a/src/torchcodec/_core/Metadata.cpp b/src/torchcodec/_core/Metadata.cpp
+index e6806c0..a095bbc 100644
+--- a/src/torchcodec/_core/Metadata.cpp
++++ b/src/torchcodec/_core/Metadata.cpp
+@@ -105,8 +105,10 @@ ContainerMetadata get_container_metadata_from_format_context(
+       stream_metadata.post_rotation_width = width;
+       stream_metadata.post_rotation_height = height;
+ 
++      // Containers such as WebM can carry pixel shape on AVStream even when
++      // codecpar has an unspecified ratio. Use FFmpeg's precedence/resolver.
+       stream_metadata.sample_aspect_ratio =
+-          av_stream->codecpar->sample_aspect_ratio;
++          av_guess_sample_aspect_ratio(format_context, av_stream, nullptr);
+ 
+       if (av_stream->codecpar->color_primaries != AVCOL_PRI_UNSPECIFIED) {
+         stream_metadata.color_primaries = av_stream->codecpar->color_primaries;
+diff --git a/src/torchcodec/_core/Transform.cpp b/src/torchcodec/_core/Transform.cpp
+index 547565a..5ab678e 100644
+--- a/src/torchcodec/_core/Transform.cpp
++++ b/src/torchcodec/_core/Transform.cpp
+@@ -133,6 +133,19 @@ std::pair<int, int> CropTransform::get_origin(const FrameDims& input_dims) const
+   return ret;
+ }
+ 
++std::string PadTransform::get_filter_graph_cpu() const {
++  std::string ret = "pad=" + std::to_string(dims_.width) + ":" + std::to_string(dims_.height) + ":" +
++      std::to_string(left_) + ":" + std::to_string(top_) + ":color=black";
++  return ret;
++}
++
++void PadTransform::validate(const FrameDims& input_dims) const {
++  STD_TORCH_CHECK(dims_.width > 0 && dims_.height > 0 && left_ >= 0 && top_ >= 0 &&
++                  input_dims.width > 0 && input_dims.height > 0 &&
++                  int64_t(left_) + input_dims.width <= dims_.width &&
++                  int64_t(top_) + input_dims.height <= dims_.height, "Padding does not contain the input frame");
++}
++
+ Rotation rotation_from_degrees(std::optional<double> degrees) {
+   if (!degrees.has_value()) {
+     return Rotation::NONE;
+@@ -193,6 +206,13 @@ RotationTransform::RotationTransform(
+   }
+ }
+ 
++void RotationTransform::validate(const FrameDims& input_dims) const {
++  bool swaps = rotation_ == Rotation::CCW90 || rotation_ == Rotation::CW90;
++  STD_TORCH_CHECK(output_dims_.width == (swaps ? input_dims.height : input_dims.width) &&
++                  output_dims_.height == (swaps ? input_dims.width : input_dims.height),
++                  "Rotation input dimensions disagree with the transform plan");
++}
++
+ std::string RotationTransform::get_filter_graph_cpu() const {
+   switch (rotation_) {
+     case Rotation::NONE:
+diff --git a/src/torchcodec/_core/Transform.h b/src/torchcodec/_core/Transform.h
+index f2bba32..d93b6c3 100644
+--- a/src/torchcodec/_core/Transform.h
++++ b/src/torchcodec/_core/Transform.h
+@@ -86,6 +86,24 @@ class CropTransform : public Transform {
+   std::optional<int> y_;
+ };
+ 
++// Explicit black RGB padding used by aspect-preserving letterbox transforms.
++class PadTransform : public Transform {
++ public:
++  PadTransform(const FrameDims& dims, int left, int top) : dims_(dims), left_(left), top_(top) {}
++  std::string get_filter_graph_cpu() const override;
++  std::optional<FrameDims> get_output_frame_dims() const override {
++    auto ret = std::optional<FrameDims>(dims_);
++    return ret;
++  }
++  void validate(const FrameDims& input_dims) const override;
++  int left() const { int ret = left_; return ret; }
++  int top() const { int ret = top_; return ret; }
++ private:
++  FrameDims dims_;
++  int left_;
++  int top_;
++};
++
+ // Rotation values for RotationTransform.
+ // These correspond to video metadata rotation angles.
+ enum class Rotation {
+@@ -117,6 +135,7 @@ class RotationTransform : public Transform {
+  public:
+   RotationTransform(Rotation rotation, const FrameDims& input_dims);
+   Rotation rotation() const { return rotation_; }
++  void validate(const FrameDims& input_dims) const override;
+ 
+   std::string get_filter_graph_cpu() const override;
+   std::optional<FrameDims> get_output_frame_dims() const override;
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+index a16b4ff..ee4d0da 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+@@ -281,6 +281,7 @@ struct VaapiHipDeviceInterface::Impl {
+     FrameDims dims;
+     std::optional<CropTransform> crop;
+     Rotation rotation = Rotation::NONE;
++    std::optional<PadTransform> pad;
+   };
+   std::vector<GeometryStep> geometry;
+   OutputDtype output_dtype = OutputDtype::UINT8;
+@@ -338,9 +339,11 @@ void VaapiHipDeviceInterface::initialize_color_conversion(
+     int sample_bytes = impl_->output_dtype == OutputDtype::FLOAT32 ? 2 : 1;
+     STD_TORCH_CHECK(dims && dims->width > 0 && dims->width <= INT_MAX / (3 * sample_bytes) && dims->height > 0,
+                     "Invalid vaapi_hip transform dimensions");
+-    Impl::GeometryStep step{*dims, std::nullopt, Rotation::NONE};
++    Impl::GeometryStep step{*dims, std::nullopt, Rotation::NONE, std::nullopt};
+     if (auto* crop = dynamic_cast<const CropTransform*>(transform.get())) {
+       step.crop = *crop;
++    } else if (auto* pad = dynamic_cast<const PadTransform*>(transform.get())) {
++      step.pad = *pad;
+     } else if (auto* rotation = dynamic_cast<const RotationTransform*>(transform.get())) {
+       step.rotation = rotation->rotation();
+     } else {
+@@ -434,6 +437,12 @@ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+       const auto* source = rgb + (int64_t(top) * current_width + left) * 3 * sample_bytes;
+       check_hip(hipMemcpy2DAsync(destination, output_pitch, source,
+           int64_t(current_width) * 3 * sample_bytes, output_pitch, dims.height, hipMemcpyDeviceToDevice, stream));
++    } else if (step.pad) {
++      step.pad->validate(FrameDims(current_height, current_width));
++      check_hip(hipMemsetAsync(destination, 0, output_pitch * dims.height, stream));
++      auto* start = destination + (int64_t(step.pad->top()) * dims.width + step.pad->left()) * 3 * sample_bytes;
++      check_hip(hipMemcpy2DAsync(start, output_pitch, rgb, int64_t(current_width) * 3 * sample_bytes,
++          int64_t(current_width) * 3 * sample_bytes, current_height, hipMemcpyDeviceToDevice, stream));
+     } else if (step.rotation != Rotation::NONE) {
+       bool swaps = step.rotation == Rotation::CCW90 || step.rotation == Rotation::CW90;
+       STD_TORCH_CHECK(dims.width == (swaps ? current_height : current_width) &&
+diff --git a/src/torchcodec/_core/_decoder_utils.py b/src/torchcodec/_core/_decoder_utils.py
+index 1096014..371b2b3 100644
+--- a/src/torchcodec/_core/_decoder_utils.py
++++ b/src/torchcodec/_core/_decoder_utils.py
+@@ -241,6 +241,8 @@ def create_video_decoder(
+     transform_specs = _make_transform_specs(
+         transforms,
+         input_dims=(metadata.height, metadata.width),
++        pixel_aspect_ratio=metadata.pixel_aspect_ratio,
++        rotation=metadata.rotation,
+     )
+ 
+     add_video_stream(
+diff --git a/src/torchcodec/_core/custom_ops.cpp b/src/torchcodec/_core/custom_ops.cpp
+index 04526ee..ba3ad2f 100644
+--- a/src/torchcodec/_core/custom_ops.cpp
++++ b/src/torchcodec/_core/custom_ops.cpp
+@@ -562,6 +562,17 @@ std::vector<Transform*> make_transforms(
+       transforms.push_back(make_resize_transform(transform_spec));
+     } else if (name == "crop") {
+       transforms.push_back(make_crop_transform(transform_spec));
++    } else if (name == "rotate") {
++      STD_TORCH_CHECK(transform_spec.size() == 4, "rotate requires angle, input height and input width");
++      int angle = checked_to_non_negative_int(transform_spec[1]);
++      STD_TORCH_CHECK(angle <= 270 && angle % 90 == 0, "Unsupported rotation angle");
++      transforms.push_back(new RotationTransform(rotation_from_degrees(angle == 270 ? -90 : angle),
++          FrameDims(checked_to_positive_int(transform_spec[2]), checked_to_positive_int(transform_spec[3]))));
++    } else if (name == "pad") {
++      STD_TORCH_CHECK(transform_spec.size() == 5, "pad requires height, width, left and top");
++      transforms.push_back(new PadTransform(
++          FrameDims(checked_to_positive_int(transform_spec[1]), checked_to_positive_int(transform_spec[2])),
++          checked_to_non_negative_int(transform_spec[3]), checked_to_non_negative_int(transform_spec[4])));
+     } else if (name == "center_crop") {
+       transforms.push_back(make_center_crop_transform(transform_spec));
+     } else {
+diff --git a/src/torchcodec/transforms/__init__.py b/src/torchcodec/transforms/__init__.py
+index 85548b0..5e916cf 100644
+--- a/src/torchcodec/transforms/__init__.py
++++ b/src/torchcodec/transforms/__init__.py
+@@ -10,6 +10,8 @@ from ._decoder_transforms import (  # noqa
+     DecoderTransform,
+     RandomCrop,
+     Resize,
++    ResizeAspect,
++    Rotate,
+ )
+ 
+ from ._hdr import hdr_to_linear, hdr_to_sdr  # noqa
+diff --git a/src/torchcodec/transforms/_decoder_transforms.py b/src/torchcodec/transforms/_decoder_transforms.py
+index 16eb5e9..38e76c8 100644
+--- a/src/torchcodec/transforms/_decoder_transforms.py
++++ b/src/torchcodec/transforms/_decoder_transforms.py
+@@ -7,6 +7,7 @@
+ 
+ from abc import ABC, abstractmethod
+ from collections.abc import Sequence
++from fractions import Fraction
+ from types import ModuleType
+ 
+ import torch
+@@ -137,6 +138,104 @@ class Resize(DecoderTransform):
+         return cls(size=tv_resize.size)
+ 
+ 
++class ResizeAspect(DecoderTransform):
++    """Preserve display aspect ratio inside an exact output (height, width).
++
++    ``mode="fit"`` letterboxes with black RGB pixels. ``mode="fill"`` scales
++    to cover the output and center crops. Interpolation is antialiased bilinear.
++    ``pixel_aspect_ratio="auto"`` uses source metadata, including rotation;
++    an explicit positive (numerator, denominator) overrides that metadata.
++    Output pixels are square. Integer geometry uses nearest-even rounding for
++    fit, outward rounding for fill, and puts any extra padding on right/bottom.
++    """
++
++    def __init__(self, size: Sequence[int], *, mode="fit", pixel_aspect_ratio="auto"):
++        if len(size) != 2 or any(type(value) is not int or not 0 < value < 2**31 for value in size):
++            raise ValueError("ResizeAspect size must contain two positive 32-bit integers.")
++        if mode not in ("fit", "fill"):
++            raise ValueError("ResizeAspect mode must be fit or fill.")
++        if pixel_aspect_ratio != "auto":
++            if (not isinstance(pixel_aspect_ratio, (tuple, list)) or len(pixel_aspect_ratio) != 2 or
++                    any(type(value) is not int or value <= 0 for value in pixel_aspect_ratio)):
++                raise ValueError("pixel_aspect_ratio must be auto or a positive integer (numerator, denominator).")
++            pixel_aspect_ratio = tuple(pixel_aspect_ratio)
++        self.size = tuple(size)
++        self.mode = mode
++        self.pixel_aspect_ratio = pixel_aspect_ratio
++
++    def _with_source_ratio(self, ratio: Fraction):
++        selected = ((ratio.numerator, ratio.denominator) if self.pixel_aspect_ratio == "auto"
++                    else self.pixel_aspect_ratio)
++        ret = ResizeAspect(self.size, mode=self.mode, pixel_aspect_ratio=selected)
++        return ret
++
++    def _make_transform_spec(self, input_dims: tuple[int | None, int | None]) -> str:
++        height, width = input_dims
++        if height is None or width is None or height <= 0 or width <= 0:
++            raise ValueError("ResizeAspect requires known positive input dimensions.")
++        if self.pixel_aspect_ratio == "auto":
++            raise ValueError("ResizeAspect auto pixel ratio must be resolved from video metadata.")
++        ratio = Fraction(*self.pixel_aspect_ratio)
++        display_width = width * ratio
++        out_h, out_w = self.size
++        width_limited = out_w * height <= out_h * display_width
++        use_width = width_limited if self.mode == "fit" else not width_limited
++        if use_width:
++            scaled_w = out_w
++            exact_h = out_w * height / display_width
++            scaled_h = max(1, round(exact_h)) if self.mode == "fit" else -(-exact_h.numerator // exact_h.denominator)
++        else:
++            scaled_h = out_h
++            exact_w = out_h * display_width / height
++            scaled_w = max(1, round(exact_w)) if self.mode == "fit" else -(-exact_w.numerator // exact_w.denominator)
++        if max(scaled_h, scaled_w) >= 2**31:
++            raise ValueError("ResizeAspect intermediate dimensions exceed the 32-bit limit.")
++        prefix = f"resize, {scaled_h}, {scaled_w}"
++        if self.mode == "fit":
++            ret = prefix + f";pad, {out_h}, {out_w}, {(out_w - scaled_w) // 2}, {(out_h - scaled_h) // 2}"
++        else:
++            ret = prefix + f";center_crop, {out_h}, {out_w}"
++        return ret
++
++    def _get_output_dims(self) -> tuple[int | None, int | None] | None:
++        ret = self.size
++        return ret
++
++
++class Rotate(DecoderTransform):
++    """Rotate by an integer multiple of 90 degrees counter-clockwise.
++
++    Applied in transform-list order, after automatic container metadata rotation.
++    The result is contiguous; no interpolation, padding or colour change occurs.
++    """
++
++    def __init__(self, angle: int):
++        if type(angle) is not int or angle % 90:
++            raise ValueError("Rotate angle must be an integer multiple of 90 degrees.")
++        self.angle = angle % 360
++        self._input_dims = None
++
++    def _with_input_dims(self, input_dims):
++        if any(value is None or value <= 0 for value in input_dims):
++            raise ValueError("Rotate requires known positive input dimensions.")
++        ret = Rotate(self.angle)
++        ret._input_dims = input_dims
++        return ret
++
++    def _make_transform_spec(self, input_dims: tuple[int | None, int | None]) -> str:
++        height, width = input_dims
++        ret = f"rotate, {self.angle}, {height}, {width}"
++        if self.angle == 0:
++            ret = f"resize, {height}, {width}"
++        return ret
++
++    def _get_output_dims(self) -> tuple[int | None, int | None] | None:
++        if self._input_dims is None:
++            raise ValueError("Rotate input dimensions have not been resolved.")
++        ret = self._input_dims[::-1] if self.angle % 180 else self._input_dims
++        return ret
++
++
+ class Crop(DecoderTransform):
+     """Crop at explicit pixel coordinates without padding.
+ 
+@@ -310,6 +409,7 @@ class RandomCrop(DecoderTransform):
+ def _make_transform_specs(
+     transforms: Sequence[DecoderTransform | nn.Module] | None,
+     input_dims: tuple[int | None, int | None],
++    *, pixel_aspect_ratio: Fraction | None = None, rotation: float | None = None,
+ ) -> str:
+     """Given a sequence of transforms, turn those into the specification string
+        the core API expects.
+@@ -377,6 +477,9 @@ def _make_transform_specs(
+         ]
+     ] = []
+     curr_input_dims = input_dims
++    current_ratio = pixel_aspect_ratio if pixel_aspect_ratio and pixel_aspect_ratio > 0 else Fraction(1, 1)
++    if rotation is not None and int(abs(rotation) / 90 + 0.5) % 2:
++        current_ratio = 1 / current_ratio
+     for transform in transforms:
+         if not isinstance(transform, DecoderTransform):
+             if not tv_available:
+@@ -398,6 +501,16 @@ def _make_transform_specs(
+                     "v2 transform."
+                 )
+ 
++        if isinstance(transform, Rotate):
++            transform = transform._with_input_dims(curr_input_dims)
++            if transform.angle % 180:
++                current_ratio = 1 / current_ratio
++        if isinstance(transform, ResizeAspect):
++            transform = transform._with_source_ratio(current_ratio)
++            current_ratio = Fraction(1, 1)
++        elif isinstance(transform, Resize):
++            # Explicit stretch sizes define a square-pixel tensor grid.
++            current_ratio = Fraction(1, 1)
+         converted_transforms.append((transform, curr_input_dims))
+         output_dims = transform._get_output_dims()
+         curr_input_dims = output_dims if output_dims is not None else curr_input_dims
+diff --git a/test/test_vaapi_hip_aspect.py b/test/test_vaapi_hip_aspect.py
+new file mode 100644
+index 0000000..3d19baa
+--- /dev/null
++++ b/test/test_vaapi_hip_aspect.py
+@@ -0,0 +1,186 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""Aspect geometry and pixel shape are checked against independent CPU operations."""
++from fractions import Fraction
++import gc
++import os
++from pathlib import Path
++import subprocess
++
++import pytest
++import torch
++import torch.nn.functional as F
++from torchcodec.decoders import VideoDecoder, set_cuda_backend
++from torchcodec.transforms import CenterCrop, Crop, Resize, ResizeAspect, Rotate
++from torchcodec.transforms._decoder_transforms import _make_transform_specs
++from .test_vaapi_hip_formats import clips  # noqa: F401
++
++pytestmark = pytest.mark.skipif(not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test")
++DEVICE = os.environ.get("TORCHCODEC_HIP_TEST_DEVICE", "cuda:0")
++VIDEOS = Path("/home/butler/rcb_ai_wsp_torchcodec/torchcodec_tests/videos")
++
++
++def decoder(path, transforms=(), dtype=torch.uint8, device=DEVICE):
++    with set_cuda_backend("nvdec" if str(device) == "cpu" else "vaapi_hip"):
++        ret = VideoDecoder(path, device=device, transforms=transforms, output_dtype=dtype, num_ffmpeg_threads=1)
++    return ret
++
++
++def expected_geometry(frame, scaled, size, mode):
++    scale = 65535 if frame.dtype == torch.float32 else 255
++    source = frame.cpu().float() * (scale if frame.dtype == torch.float32 else 1)
++    resized = F.interpolate(source[None], size=scaled, mode="bilinear", align_corners=False, antialias=True)[0]
++    resized = resized.round().clamp(0, scale)
++    h, w = size
++    sh, sw = scaled
++    if mode == "fit":
++        top, left = (h - sh) // 2, (w - sw) // 2
++        result = torch.zeros((3, h, w))
++        result[:, top:top + sh, left:left + sw] = resized
++    else:
++        top, left = round((sh - h) / 2), round((sw - w) / 2)
++        result = resized[:, top:top + h, left:left + w]
++    ret = result / scale if frame.dtype == torch.float32 else result.to(torch.uint8)
++    return ret
++
++
++# Literal dimensions independently computed for every source parity and pixel shape.
++CASES = [(16, 16, (1, 1), "fit", (15, 15)), (17, 16, (1, 1), "fit", (15, 16)),
++         (16, 17, (1, 1), "fit", (15, 14)), (17, 17, (1, 1), "fit", (15, 15)),
++         (17, 17, (2, 1), "fit", (10, 19)), (17, 17, (1, 2), "fit", (15, 8)),
++         (17, 17, (1, 1), "fill", (19, 19)), (17, 16, (1, 1), "fill", (18, 19)),
++         (16, 17, (1, 1), "fill", (21, 19)), (17, 17, (2, 1), "fill", (15, 30)),
++         (17, 17, (1, 2), "fill", (38, 19))]
++
++
++@pytest.mark.parametrize("width,height,ratio,mode,scaled", CASES)
++@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32])
++def test_aspect_fit_fill_geometry(width, height, ratio, mode, scaled, dtype):
++    path = VIDEOS / f"vp9-{width}x{height}.webm"
++    original = decoder(path, dtype=dtype)
++    output = decoder(path, [ResizeAspect((15, 19), mode=mode, pixel_aspect_ratio=ratio)], dtype)
++    actual = output.get_frames_at([4, 0, 4, 2])
++    reference = original.get_frames_at([4, 0, 4, 2])
++    assert actual.data.shape == (4, 3, 15, 19)
++    for i in range(4):
++        expected = expected_geometry(reference.data[i], scaled, (15, 19), mode)
++        torch.testing.assert_close(actual.data[i].cpu(), expected, rtol=0,
++                                   atol=2 / 65535 if dtype == torch.float32 else 1)
++    torch.testing.assert_close(actual.pts_seconds, reference.pts_seconds, rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("mode", ["fit", "fill"])
++@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32])
++def test_p010_aspect_precision_and_stream(clips, mode, dtype):
++    path, _ = clips(129, 128, colour=True)
++    original = decoder(path, dtype=dtype)
++    # Display aspect 258/128: width-limited fit gives65x131; fill gives97x196.
++    scaled = (65, 131) if mode == "fit" else (97, 196)
++    stream = torch.cuda.Stream(device=DEVICE)
++    with torch.cuda.stream(stream):
++        output = decoder(path, [ResizeAspect((97, 131), mode=mode, pixel_aspect_ratio=(2, 1))], dtype)
++        actual = output.get_frames_at([8, 2, 8, 0]).data
++        del output
++        gc.collect()
++        for i, index in enumerate([8, 2, 8, 0]):
++            reference = expected_geometry(original[index], scaled, (97, 131), mode)
++            torch.testing.assert_close(actual[i].cpu(), reference, rtol=0,
++                                       atol=2 / 65535 if dtype == torch.float32 else 1)
++
++
++@pytest.mark.parametrize("angle,scaled", [(0, (10, 19)), (90, (15, 8)), (270, (15, 8))])
++def test_auto_pixel_shape_after_metadata_rotation(tmp_path, angle, scaled):
++    tagged = tmp_path / "wide-pixels.webm"
++    source = VIDEOS / "vp9-17x17.webm"
++    subprocess.run(["ffmpeg", "-v", "error", "-i", str(source), "-frames:v", "8", "-vf", "setsar=2/1",
++                    "-c:v", "libvpx-vp9", "-lossless", "1", "-cpu-used", "8", str(tagged)],
++                   check=True, capture_output=True)
++    if angle:
++        rotated = tmp_path / "rotated.mp4"
++        subprocess.run(["ffmpeg", "-v", "error", "-display_rotation", str(angle), "-i", str(tagged),
++                        "-c", "copy", str(rotated)], check=True, capture_output=True)
++        tagged = rotated
++    original = decoder(tagged)
++    assert original.metadata.pixel_aspect_ratio == Fraction(2, 1)
++    actual = decoder(tagged, [ResizeAspect((15, 19))])
++    expected = expected_geometry(original[0], scaled, (15, 19), "fit")
++    torch.testing.assert_close(actual[0].cpu(), expected, rtol=0, atol=1)
++
++
++@pytest.mark.parametrize("mode,scaled", [("fit", (15, 15)), ("fill", (19, 19))])
++def test_cpu_aspect_filter_matches_explicit_existing_ops(mode, scaled):
++    path = VIDEOS / "vp9-17x17.webm"
++    actual = decoder(path, [ResizeAspect((15, 19), mode=mode)], device="cpu")[0]
++    if mode == "fill":
++        expected = decoder(path, [Resize(scaled), CenterCrop((15, 19))], device="cpu")[0]
++    else:
++        resized = decoder(path, [Resize(scaled)], device="cpu")[0]
++        expected = torch.zeros((3, 15, 19), dtype=torch.uint8)
++        expected[:, :, 2:17] = resized
++    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
++
++
++def test_aspect_transform_reuse_and_pipeline_pixel_shape():
++    aspect = ResizeAspect((15, 19))
++    a = _make_transform_specs([aspect], (17, 17), pixel_aspect_ratio=Fraction(2))
++    b = _make_transform_specs([aspect], (17, 17), pixel_aspect_ratio=Fraction(1, 2))
++    assert a.startswith("resize, 10, 19;") and b.startswith("resize, 15, 8;")
++    assert aspect.pixel_aspect_ratio == "auto"
++    twice = _make_transform_specs([aspect, aspect], (17, 17), pixel_aspect_ratio=Fraction(2))
++    assert twice.endswith("resize, 15, 19;pad, 15, 19, 0, 0")
++    cropped = _make_transform_specs([Crop((9, 11), top=1, left=3), aspect], (17, 17),
++                                    pixel_aspect_ratio=Fraction(2))
++    assert "resize, 8, 19;" in cropped
++    stretched = _make_transform_specs([Resize((17, 17)), aspect], (17, 17), pixel_aspect_ratio=Fraction(2))
++    assert "resize, 15, 15;" in stretched
++
++
++@pytest.mark.parametrize("kwargs", [{"size": (0, 1)}, {"size": (1, True)}, {"size": (1, 2), "mode": "bad"},
++                                   {"size": (1, 2), "pixel_aspect_ratio": (0, 1)},
++                                   {"size": (1, 2), "pixel_aspect_ratio": (1, 0)}])
++def test_invalid_aspect_settings(kwargs):
++    with pytest.raises(ValueError):
++        ResizeAspect(**kwargs)
++
++
++@pytest.mark.parametrize("angle", [0, 90, 180, 270, -90, 450])
++@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32])
++def test_explicit_rotation_then_crop(angle, dtype):
++    path = VIDEOS / "vp9-17x16.webm"
++    original = decoder(path, dtype=dtype)
++    output = decoder(path, [Rotate(angle), Crop((7, 9), top=1, left=3)], dtype)
++    actual = output.get_frames_at([4, 0, 4, 2]).data
++    for i, index in enumerate([4, 0, 4, 2]):
++        expected = torch.rot90(original[index].cpu(), angle // 90, (-2, -1))[:, 1:8, 3:12]
++        torch.testing.assert_close(actual[i].cpu(), expected, rtol=0, atol=0)
++
++
++def test_explicit_rotation_auto_pixel_shape():
++    transform = Rotate(90)
++    specs = _make_transform_specs([transform, ResizeAspect((15, 19))], (17, 16),
++                                  pixel_aspect_ratio=Fraction(2))
++    # Rotated grid height16,width17 and inverted pixel ratio1/2.
++    assert specs.endswith("resize, 15, 8;pad, 15, 19, 5, 0")
++    assert transform._input_dims is None
++
++
++@pytest.mark.parametrize("angle", [1, 45, 90.0, True])
++def test_invalid_rotation(angle):
++    with pytest.raises(ValueError, match="integer multiple"):
++        Rotate(angle)
++
++
++@pytest.mark.parametrize("angle", [0, 90, 180, 270])
++def test_cpu_explicit_rotation(angle):
++    path = VIDEOS / "vp9-17x16.webm"
++    original = decoder(path, device="cpu")[0]
++    output = decoder(path, [Rotate(angle)], device="cpu")[0]
++    torch.testing.assert_close(output, torch.rot90(original, angle // 90, (-2, -1)), rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("angle,scaled", [(45, (15, 8)), (-45, (15, 8)), (135, (10, 19)), (-135, (10, 19))])
++def test_metadata_rotation_rounding_matches_native(angle, scaled):
++    specs = _make_transform_specs([ResizeAspect((15, 19))], (17, 17),
++                                  pixel_aspect_ratio=Fraction(2), rotation=angle)
++    assert specs.startswith(f"resize, {scaled[0]}, {scaled[1]};")
+diff --git a/tools/vaapi/README.md b/tools/vaapi/README.md
+index 5abdc3d..7114a7b 100644
+--- a/tools/vaapi/README.md
++++ b/tools/vaapi/README.md
+@@ -8,6 +8,10 @@ mastering-display/content-light metadata is preserved. Explicit HDR linearizatio
+ and SDR rendering tensor functions are documented in the final format section.
+ The original baseline descriptions below apply to their specific stages.
+ 
++Decoder geometry now includes explicit/center/random crops, right-angle Rotate,
++and ResizeAspect fit/fill with automatic or explicit pixel shape. See the aspect
++section below; early checkpoint limitations are historical.
++
+ # Experimental VAAPI baseline
+ 
+ Base: TorchCodec 31c3b0bd65d4950eb6df854b77ecf944cf873f8b.
+@@ -594,3 +598,42 @@ Full regressions: 374 GPU0 cases (one initially skipped fixture passed separatel
+ 371 GPU1 cases with three unsupported AV1 skips. Existing uint8 tolerances unchanged.
+ Aspect-ratio policies, sample-aspect-ratio correction, explicit rotation API and
+ geometry in direct YUV transcoding remain subsequent transform-stage work.
++
++
++### Aspect-aware decoder geometry and explicit rotation
++
++```python
++with set_cuda_backend("vaapi_hip"):
++    decoder = VideoDecoder(path, device="cuda:0", transforms=[
++        Rotate(90), ResizeAspect((720, 1280), mode="fit"),
++    ])
++```
++
++ResizeAspect uses an exact target (height,width). Fit resizes inside the box and
++pads with RGB black; fill resizes to cover the box and center crops. Fit rounds
++scaled dimensions to nearest even at half-integer ties; fill rounds outward.
++Extra padding goes on right/bottom. Center-crop coordinates retain FFmpeg's
++nearest-even rounding. Integer output dimensions can approximate display aspect
++only to the available pixel grid, especially for singleton/thin output sizes.
++
++Default pixel_aspect_ratio="auto" uses the source header. Positive explicit
++(numerator,denominator) overrides are accepted. Metadata extraction now uses
++av_guess_sample_aspect_ratio, including container SAR when codecpar lacks it.
++90-degree metadata/user rotations invert pixel shape. Crops retain it; explicit
++Resize or ResizeAspect defines a square-pixel output for subsequent transforms.
++Unknown/invalid header SAR defaults to square. Transform objects are not mutated
++when reused across videos. Source metadata remains source metadata; frame tensor
++shapes reflect transforms. Dynamic per-frame geometry/pixel shape is unsupported.
++
++Rotate(angle) accepts integer multiples of90 degrees, counter-clockwise, applied
++in list order after container rotation. No arbitrary-angle interpolation. RGB
++operations stay in the selected coded colour space, using the existing antialiased
++bilinear resize rule, not implicit HDR linearization/tone mapping. Padding is
++zero RGB in uint8 or high-precision staging. CPU filters share the same public
++aspect/rotation planning; GPU pixels remain on GPU.
++
++62 aspect/explicit-rotation/metadata cases pass on each selected GPU configuration;
++59 upstream CPU transform/metadata cases pass. Literal geometry, independent CPU
++interpolation/grid references, P010 precision, source parity, bars, SAR2:1 and1:2,
++rotation order and half-angle metadata rounding are covered. Earlier crop/resize
++cases remain valid. Build/runtime validation uses the full patch series at31c3b0b.
