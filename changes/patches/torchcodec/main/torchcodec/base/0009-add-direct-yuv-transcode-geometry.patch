@@ -1,0 +1,1103 @@
+From 02a7590a54d49ba43de51eddfedb829503217535 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Fri, 4 Dec 2026 04:06:41 -0800
+Subject: [PATCH] Add direct YUV transcode geometry
+
+- Accept ordered crop, right-angle rotation, resize
+  and aspect/letterbox transforms in direct GPU
+  transcoding. Apply metadata rotation first and
+  optional size stretch last, without RGB roundtrip.
+- Share the decoder display with the encoder. Keep
+  surface forwarding and legacy separable resize
+  when applicable. Process explicit geometry on HIP
+  Y/UV planes, retaining allocations until completion.
+- Preserve chroma phase for odd source/intermediate
+  shapes and left/center/top/bottom sample locations.
+  Use widened triangle reduction and bilinear affine
+  sampling, normalized clamp or neutral-black pad.
+  Treat unspecified4:2:0 siting as left by default.
+- Retain P010 ten-bit storage with zero low bits.
+  Preserve source pixel shape on forwarding/crop,
+  invert it on quarter-turns and use square pixels
+  after resize. Remove burned-in display matrices.
+- Preserve timestamps, colour and static HDR side
+  data without recomputing light statistics. Keep
+  existing codec/HDR/alignment/static-format guards.
+  Expose processed_frames as a compatible alias.
+- Use header-only planning with deterministic
+  Demuxer ownership cleanup, including error paths.
+  Retain exclusive output creation and safe failure
+  cleanup. Document HEVC qp0 automatic semantics.
+- Build six FFmpeg variants for gfx1100/gfx90a.
+  Validate472 cases with GPU0 selected and468 cases
+  with GPU1 selected plus four unsupported AV1 skips;
+  59 CPU cases and216 native plane/canary cases pass.
+- Validate coded YUV against independent CPU grid
+  references, odd source/crop parities,8/10-bit and
+  left/center phase, bars/range, rotated pixel shape,
+  HDR tags/static metadata, streams, lifetime and FDs.
+- Save216 new geometry timing records plus prior
+  crop timings, with exact inputs/outputs, commands
+  and checksums. General affine sampling is slower
+  than legacy resize; no broad speedup is claimed.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ src/torchcodec/_core/DeviceInterface.h        |   4 +
+ src/torchcodec/_core/Encoder.cpp              |  12 +-
+ src/torchcodec/_core/Encoder.h                |   2 +
+ src/torchcodec/_core/GpuResize.h              |  12 +
+ src/torchcodec/_core/GpuResize.hip            |  66 ++++
+ src/torchcodec/_core/Transcode.cpp            |  56 +++-
+ src/torchcodec/_core/Transcode.h              |   5 +-
+ .../_core/VaapiHipDeviceInterface.cpp         | 152 ++++++++--
+ .../_core/VaapiHipDeviceInterface.h           |   1 +
+ src/torchcodec/_core/custom_ops.cpp           |  13 +-
+ src/torchcodec/encoders/_transcode.py         |  43 ++-
+ test/test_vaapi_hip_transcode.py              |  26 +-
+ test/test_vaapi_hip_transcode_geometry.py     | 286 ++++++++++++++++++
+ tools/vaapi/README.md                         |  73 +++++
+ 14 files changed, 694 insertions(+), 57 deletions(-)
+ create mode 100644 test/test_vaapi_hip_transcode_geometry.py
+
+diff --git a/src/torchcodec/_core/DeviceInterface.h b/src/torchcodec/_core/DeviceInterface.h
+index 36d8210..f0c005c 100644
+--- a/src/torchcodec/_core/DeviceInterface.h
++++ b/src/torchcodec/_core/DeviceInterface.h
+@@ -239,6 +239,10 @@ class DeviceInterface {
+   }
+ 
+ 
++  virtual void set_transcode_transforms(const std::vector<std::unique_ptr<Transform>>& transforms) {
++    STD_TORCH_CHECK(transforms.empty(), "This backend does not support direct transcode transforms");
++  }
++
+  protected:
+   StableDevice device_;
+   SharedAVCodecContext codec_context_;
+diff --git a/src/torchcodec/_core/Encoder.cpp b/src/torchcodec/_core/Encoder.cpp
+index 406c0ae..8bc78f9 100644
+--- a/src/torchcodec/_core/Encoder.cpp
++++ b/src/torchcodec/_core/Encoder.cpp
+@@ -497,6 +497,8 @@ void MultiStreamEncoder::initialize_video_stream(VideoStream& video_stream) {
+   video_stream.device_interface->register_hardware_device_with_codec(
+       video_stream.av_codec_context.get());
+   if (video_stream.transcode_metadata) {
++    video_stream.device_interface->set_transcode_transforms(video_stream.transcode_transforms);
++    video_stream.transcode_transforms.clear();
+     video_stream.device_interface->setup_hardware_frame_context_for_transcoding(
+         video_stream.av_codec_context.get(), *video_stream.transcode_metadata);
+     const auto& metadata = *video_stream.transcode_metadata;
+@@ -505,7 +507,8 @@ void MultiStreamEncoder::initialize_video_stream(VideoStream& video_stream) {
+     av_codec_context->color_primaries = metadata.color_primaries;
+     av_codec_context->color_trc = metadata.color_trc;
+     av_codec_context->chroma_sample_location = metadata.chroma_location;
+-    av_codec_context->sample_aspect_ratio = AVRational{1, 1};
++    av_codec_context->sample_aspect_ratio = metadata.sample_aspect_ratio.num > 0 &&
++        metadata.sample_aspect_ratio.den > 0 ? metadata.sample_aspect_ratio : AVRational{1, 1};
+     video_stream.transcode_metadata.reset();
+   } else {
+     video_stream.device_interface->setup_hardware_frame_context_for_encoding(
+@@ -695,6 +698,13 @@ void MultiStreamEncoder::set_transcode_metadata(int stream_index, const AVFrame&
+   stream.source_time_base = time_base;
+ }
+ 
++void MultiStreamEncoder::set_transcode_transforms(
++    int stream_index, std::vector<std::unique_ptr<Transform>> transforms) {
++  STD_TORCH_CHECK(!closed_ && !header_written_ && stream_index >= 0 && size_t(stream_index) < video_streams_.size(),
++                  "Set transcode geometry on a valid stream before opening");
++  video_streams_[stream_index].transcode_transforms = std::move(transforms);
++}
++
+ void MultiStreamEncoder::add_hardware_frame(
+     const AVFrame& frame, int stream_index, int64_t pts, int64_t duration) {
+   STD_TORCH_CHECK(!closed_ && header_written_, "Open the transcoder before submitting frames");
+diff --git a/src/torchcodec/_core/Encoder.h b/src/torchcodec/_core/Encoder.h
+index a4a25ac..e57d5a3 100644
+--- a/src/torchcodec/_core/Encoder.h
++++ b/src/torchcodec/_core/Encoder.h
+@@ -77,6 +77,7 @@ class FORCE_PUBLIC_VISIBILITY MultiStreamEncoder {
+   void add_frames(const torch::stable::Tensor& frames, int stream_index);
+   void add_samples(const torch::stable::Tensor& samples, int stream_index);
+   void set_transcode_metadata(int stream_index, const AVFrame& frame, AVRational time_base);
++  void set_transcode_transforms(int stream_index, std::vector<std::unique_ptr<Transform>> transforms);
+   void add_hardware_frame(const AVFrame& frame, int stream_index, int64_t pts, int64_t duration);
+   void close();
+ 
+@@ -90,6 +91,7 @@ class FORCE_PUBLIC_VISIBILITY MultiStreamEncoder {
+     AVStream* av_stream = nullptr;
+     int num_encoded_frames = 0;
+     UniqueAVFrame transcode_metadata;
++    std::vector<std::unique_ptr<Transform>> transcode_transforms;
+     std::optional<AVRational> source_time_base;
+     int64_t last_frame_pts = AV_NOPTS_VALUE;
+     std::map<int64_t, int64_t> pending_durations;
+diff --git a/src/torchcodec/_core/GpuResize.h b/src/torchcodec/_core/GpuResize.h
+index b81f42f..291212e 100644
+--- a/src/torchcodec/_core/GpuResize.h
++++ b/src/torchcodec/_core/GpuResize.h
+@@ -21,4 +21,16 @@ void launch_resize_uint16(
+     const uint16_t* input, uint16_t* output, float* scratch,
+     int source_width, int source_height, int output_width, int output_height,
+     int channels, int64_t input_pitch, int64_t output_pitch, hipStream_t stream, int bit_shift = 0);
++// Inverse affine sampling in plane sample-center coordinates. Right-angle
++// geometry has one nonzero coefficient per row. Constant borders implement pad.
++struct PlaneGeometry {
++  float xx = 1, xy = 0, x0 = 0;
++  float yx = 0, yy = 1, y0 = 0;
++  bool constant_border = false;
++};
++void launch_geometry_plane(
++    const uint8_t* input, uint8_t* output, int sample_bytes, int bit_shift,
++    int source_width, int source_height, int output_width, int output_height,
++    int channels, int64_t input_pitch, int64_t output_pitch,
++    PlaneGeometry geometry, float border_value, hipStream_t stream);
+ } // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/GpuResize.hip b/src/torchcodec/_core/GpuResize.hip
+index fc2360d..aeb6125 100644
+--- a/src/torchcodec/_core/GpuResize.hip
++++ b/src/torchcodec/_core/GpuResize.hip
+@@ -93,4 +93,70 @@ void launch_resize_uint16(const uint16_t* input, uint16_t* output, float* scratc
+   resize_vertical<<<vertical_grid, block, 0, stream>>>(scratch, output,
+       source_height, output_width, output_height, channels, output_pitch, bit_shift);
+ }
++namespace {
++// Same widened triangle/renormalized-edge rule as the separable resize kernel.
++// Affine positions additionally retain the chroma phase for crop/rotation/SAR.
++template <typename T>
++__global__ void geometry_plane_kernel(
++    const T* input, T* output, int bit_shift,
++    int source_width, int source_height, int output_width, int output_height,
++    int channels, int64_t input_pitch, int64_t output_pitch,
++    PlaneGeometry g, float border_value) {
++  int x = blockIdx.x * blockDim.x + threadIdx.x;
++  int y = blockIdx.y * blockDim.y + threadIdx.y;
++  if (x >= output_width || y >= output_height) {
++    return;
++  }
++  float cx = g.xx * x + g.xy * y + g.x0;
++  float cy = g.yx * x + g.yy * y + g.y0;
++  float sx = fmaxf(fabsf(g.xx) + fabsf(g.xy), 1.0f);
++  float sy = fmaxf(fabsf(g.yx) + fabsf(g.yy), 1.0f);
++  int first_x = int(floorf(cx - sx)) + 1, last_x = int(ceilf(cx + sx));
++  int first_y = int(floorf(cy - sy)) + 1, last_y = int(ceilf(cy + sy));
++  auto* line = reinterpret_cast<T*>(reinterpret_cast<uint8_t*>(output) + int64_t(y) * output_pitch);
++  for (int channel = 0; channel < channels; ++channel) {
++    float total = 0.0f, weights = 0.0f;
++    for (int iy = first_y; iy < last_y; ++iy) {
++      float wy = fmaxf(0.0f, 1.0f - fabsf((iy - cy) / sy));
++      for (int ix = first_x; ix < last_x; ++ix) {
++        float weight = wy * fmaxf(0.0f, 1.0f - fabsf((ix - cx) / sx));
++        bool inside = ix >= 0 && ix < source_width && iy >= 0 && iy < source_height;
++        if (inside) {
++          const auto* source = reinterpret_cast<const T*>(reinterpret_cast<const uint8_t*>(input) +
++              int64_t(iy) * input_pitch);
++          total += weight * source[int64_t(ix) * channels + channel];
++          weights += weight;
++        } else if (g.constant_border) {
++          total += weight * border_value;
++          weights += weight;
++        }
++      }
++    }
++    // At most a half-sample beyond an edge arises from chroma phase shifts.
++    // Clamp extension has a nonzero overlapping weight; pad supplies all weights.
++    float value = weights > 0 ? total / weights : border_value;
++    float step = float(1u << bit_shift);
++    constexpr unsigned maximum = sizeof(T) == 1 ? 255 : 65535;
++    float code = fminf(float(maximum >> bit_shift), fmaxf(0.0f, floorf(value / step + 0.5f)));
++    line[int64_t(x) * channels + channel] = static_cast<T>(code * step);
++  }
++}
++} // namespace
++
++void launch_geometry_plane(
++    const uint8_t* input, uint8_t* output, int sample_bytes, int bit_shift,
++    int source_width, int source_height, int output_width, int output_height,
++    int channels, int64_t input_pitch, int64_t output_pitch,
++    PlaneGeometry geometry, float border_value, hipStream_t stream) {
++  dim3 block(16, 8);
++  dim3 grid((output_width + block.x - 1) / block.x, (output_height + block.y - 1) / block.y);
++  if (sample_bytes == 2) {
++    geometry_plane_kernel<<<grid, block, 0, stream>>>(reinterpret_cast<const uint16_t*>(input),
++        reinterpret_cast<uint16_t*>(output), bit_shift, source_width, source_height,
++        output_width, output_height, channels, input_pitch, output_pitch, geometry, border_value);
++  } else {
++    geometry_plane_kernel<<<grid, block, 0, stream>>>(input, output, bit_shift, source_width, source_height,
++        output_width, output_height, channels, input_pitch, output_pitch, geometry, border_value);
++  }
++}
+ } // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/Transcode.cpp b/src/torchcodec/_core/Transcode.cpp
+index 129f82f..65a53c4 100644
+--- a/src/torchcodec/_core/Transcode.cpp
++++ b/src/torchcodec/_core/Transcode.cpp
+@@ -25,7 +25,8 @@ std::array<int, 5> color_key(const AVFrame& frame) {
+ TranscodeResult transcode_video(
+     const std::string& source, std::unique_ptr<AVIOContextHolder> output, const std::string& format,
+     const std::string& device, const std::string& codec, std::optional<int> width,
+-    std::optional<int> height, std::optional<int> stream_index, int qp, bool drop_audio) {
++    std::optional<int> height, std::optional<int> stream_index, int qp, bool drop_audio,
++    std::vector<std::unique_ptr<Transform>> transforms) {
+   StableDevice target(device);
+   STD_TORCH_CHECK(target.type() == kStableCUDA, "Direct GPU transcoding requires a ROCm GPU device");
+   STD_TORCH_CHECK(codec == "h264_vaapi" || codec == "hevc_vaapi" || codec == "av1_vaapi",
+@@ -43,8 +44,15 @@ TranscodeResult transcode_video(
+                     "Video-only transcoding requires audio='drop' when the source contains audio");
+   }
+   auto parameters = demuxer.get_codec_parameters(selection.first);
+-  auto rotation = parameters.get_rotation();
+-  STD_TORCH_CHECK(!rotation || std::abs(*rotation) < 0.001, "Direct transcoding does not support rotated video");
++  auto rotation = rotation_from_degrees(parameters.get_rotation());
++  if (rotation != Rotation::NONE) {
++    transforms.insert(transforms.begin(), std::make_unique<RotationTransform>(rotation,
++        FrameDims(parameters.codecpar->height, parameters.codecpar->width)));
++  }
++  if (!transforms.empty() && width) {
++    transforms.push_back(std::make_unique<ResizeTransform>(FrameDims(*height, *width)));
++  }
++  bool has_geometry = !transforms.empty();
+   AVRational time_base = parameters.time_base;
+   AVRational frame_rate = parameters.r_frame_rate;
+   STD_TORCH_CHECK(time_base.num > 0 && time_base.den > 0 && frame_rate.num > 0 && frame_rate.den > 0,
+@@ -54,6 +62,7 @@ TranscodeResult transcode_video(
+   UniqueAVFrame pending;
+   std::array<int, 5> colors{};
+   int output_stream = -1;
++  AVRational source_ratio{0, 1};
+   int source_width = 0, source_height = 0, output_width = 0, output_height = 0;
+   int64_t first_pts = AV_NOPTS_VALUE, pending_pts = AV_NOPTS_VALUE, duration_end = 0;
+   int64_t count = 0, forwarded = 0, resized = 0;
+@@ -65,7 +74,7 @@ TranscodeResult transcode_video(
+                     "Transcode duration/frame count exceeds supported range");
+     encoder.add_hardware_frame(*pending, output_stream, pts, duration);
+     ++count;
+-    if (pending->width == output_width && pending->height == output_height) {
++    if (!has_geometry && pending->width == output_width && pending->height == output_height) {
+       ++forwarded;
+     } else {
+       ++resized;
+@@ -91,9 +100,10 @@ TranscodeResult transcode_video(
+     bool interlaced = frame->interlaced_frame;
+ #endif
+     STD_TORCH_CHECK(!interlaced, "Direct transcoding requires progressive video");
+-    STD_TORCH_CHECK(frame->sample_aspect_ratio.num == 0 ||
+-                    frame->sample_aspect_ratio.num == frame->sample_aspect_ratio.den,
+-                    "Direct transcoding requires square pixels");
++    AVRational ratio = av_guess_sample_aspect_ratio(container.get(), container->streams[selection.first], frame.get());
++    if (ratio.num <= 0 || ratio.den <= 0) {
++      ratio = AVRational{1, 1};
++    }
+     bool hdr = frame->color_trc == AVCOL_TRC_SMPTE2084 || frame->color_trc == AVCOL_TRC_ARIB_STD_B67;
+     STD_TORCH_CHECK(!hdr || (pool->sw_format == AV_PIX_FMT_P010LE && codec == "hevc_vaapi" &&
+                     frame->color_primaries == AVCOL_PRI_BT2020 && frame->colorspace == AVCOL_SPC_BT2020_NCL),
+@@ -112,17 +122,41 @@ TranscodeResult transcode_video(
+       source_height = frame->height;
+       STD_TORCH_CHECK(source_width == parameters.codecpar->width && source_height == parameters.codecpar->height,
+                       "Decoded dimensions disagree with input metadata; fix source display cropping first");
+-      output_width = width.value_or(source_width);
+-      output_height = height.value_or(source_height);
++      source_ratio = ratio;
++      AVRational output_ratio = ratio;
++      FrameDims dims(source_height, source_width);
++      for (const auto& transform : transforms) {
++        transform->validate(dims);
++        auto result = transform->get_output_frame_dims();
++        STD_TORCH_CHECK(result && result->width > 0 && result->height > 0, "Invalid transcode geometry dimensions");
++        dims = *result;
++        if (auto* turn = dynamic_cast<const RotationTransform*>(transform.get())) {
++          if (turn->rotation() == Rotation::CW90 || turn->rotation() == Rotation::CCW90) {
++            output_ratio = av_inv_q(output_ratio);
++          }
++        } else if (transform->is_resize()) {
++          output_ratio = AVRational{1, 1};
++        }
++      }
++      output_width = has_geometry ? dims.width : width.value_or(source_width);
++      output_height = has_geometry ? dims.height : height.value_or(source_height);
++      if (!has_geometry && width) {
++        output_ratio = AVRational{1, 1};
++      }
+       colors = color_key(*frame);
+       first_pts = pts;
+       output_stream = encoder.add_video_stream(output_height, output_width, av_q2d(frame_rate),
+           device, codec, std::nullopt, std::nullopt, std::nullopt,
+           std::map<std::string, std::string>{{"qp", std::to_string(qp)}});
+-      encoder.set_transcode_metadata(output_stream, *frame, time_base);
++      UniqueAVFrame metadata(av_frame_clone(frame.get()));
++      STD_TORCH_CHECK(metadata, "Cannot retain transcode metadata");
++      metadata->sample_aspect_ratio = output_ratio;
++      encoder.set_transcode_metadata(output_stream, *metadata, time_base);
++      encoder.set_transcode_transforms(output_stream, std::move(transforms));
+       encoder.open(format, std::move(output));
+     }
+-    STD_TORCH_CHECK(frame->width == source_width && frame->height == source_height && color_key(*frame) == colors,
++    STD_TORCH_CHECK(frame->width == source_width && frame->height == source_height && color_key(*frame) == colors &&
++                    av_cmp_q(ratio, source_ratio) == 0,
+                     "Dynamic dimensions/colour metadata are not supported in direct transcoding");
+     if (pending) {
+       submit(positive_difference(pts, pending_pts));
+diff --git a/src/torchcodec/_core/Transcode.h b/src/torchcodec/_core/Transcode.h
+index 60939ac..da730db 100644
+--- a/src/torchcodec/_core/Transcode.h
++++ b/src/torchcodec/_core/Transcode.h
+@@ -3,6 +3,8 @@
+ // Licensed under the BSD-style license in the root LICENSE file.
+ #pragma once
+ #include "AVIOContextHolder.h"
++#include "Transform.h"
++#include <vector>
+ #include <optional>
+ #include <string>
+ #include <tuple>
+@@ -12,5 +14,6 @@ using TranscodeResult = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t,
+ TranscodeResult transcode_video(
+     const std::string& source, std::unique_ptr<AVIOContextHolder> output, const std::string& format,
+     const std::string& device, const std::string& codec, std::optional<int> width,
+-    std::optional<int> height, std::optional<int> stream_index, int qp, bool drop_audio);
++    std::optional<int> height, std::optional<int> stream_index, int qp, bool drop_audio,
++    std::vector<std::unique_ptr<Transform>> transforms = {});
+ } // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+index ee4d0da..74da88f 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+@@ -599,6 +599,13 @@ UniqueAVFrame VaapiHipDeviceInterface::convert_tensor_to_av_frame_for_encoding(
+   return frame;
+ }
+ 
++void VaapiHipDeviceInterface::set_transcode_transforms(
++    const std::vector<std::unique_ptr<Transform>>& transforms) {
++  VideoStreamOptions options{};
++  options.output_dtype = OutputDtype::UINT8;
++  initialize_color_conversion(options, transforms, std::nullopt);
++}
++
+ void VaapiHipDeviceInterface::setup_hardware_frame_context_for_transcoding(
+     AVCodecContext* context, const AVFrame& frame) {
+   STD_TORCH_CHECK(frame.format == AV_PIX_FMT_VAAPI && frame.hw_frames_ctx,
+@@ -617,7 +624,7 @@ void VaapiHipDeviceInterface::setup_hardware_frame_context_for_transcoding(
+   av_buffer_unref(&context->hw_device_ctx);
+   context->hw_device_ctx = reference;
+   setup_hardware_frame_context_for_encoding(context);
+-  if (context->width == frame.width && context->height == frame.height) {
++  if (impl_->geometry.empty() && context->width == frame.width && context->height == frame.height) {
+     reference = av_buffer_ref(frame.hw_frames_ctx);
+     STD_TORCH_CHECK(reference, "Cannot retain the decoder surface pool");
+     av_buffer_unref(&context->hw_frames_ctx);
+@@ -640,7 +647,7 @@ UniqueAVFrame VaapiHipDeviceInterface::prepare_hardware_frame_for_encoding(
+                   "Direct transcoding does not support decoder cropping");
+   StableDeviceGuard guard(impl_->device_index);
+   UniqueAVFrame ret;
+-  if (frame.width == context->width && frame.height == context->height) {
++  if (impl_->geometry.empty() && frame.width == context->width && frame.height == context->height) {
+     auto* vaapi = static_cast<AVVAAPIDeviceContext*>(source_pool->device_ctx->hwctx);
+     auto id = static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(frame.data[3]));
+     VAStatus status = vaSyncSurface(vaapi->display, id);
+@@ -659,35 +666,122 @@ UniqueAVFrame VaapiHipDeviceInterface::prepare_hardware_frame_for_encoding(
+     STD_TORCH_CHECK(error >= 0, "Cannot retain transcode frame properties");
+     auto source = map_semiplanar_surface(frame, impl_->surfaces, false);
+     auto destination = map_semiplanar_surface(*ret, impl_->surfaces, true);
+-    auto scratch = torch::stable::empty(
+-        {frame.height, context->width}, kStableFloat32, std::nullopt, device_);
+-    auto* temporary = static_cast<float*>(scratch.mutable_data_ptr());
+-    void* native_stream = nullptr;
+-    TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
+-    auto stream = static_cast<hipStream_t>(native_stream);
+-    if (source_pool->sw_format == AV_PIX_FMT_P010LE) {
+-      launch_resize_uint16(reinterpret_cast<const uint16_t*>(source.data[0]),
+-          reinterpret_cast<uint16_t*>(destination.data[0]), temporary,
+-          frame.width, frame.height, context->width, context->height, 1,
+-          source.pitches[0], destination.pitches[0], stream, 6);
+-      check_hip(hipGetLastError());
+-      launch_resize_uint16(reinterpret_cast<const uint16_t*>(source.data[1]),
+-          reinterpret_cast<uint16_t*>(destination.data[1]), temporary,
+-          (frame.width + 1) / 2, (frame.height + 1) / 2, context->width / 2, context->height / 2, 2,
+-          source.pitches[1], destination.pitches[1], stream, 6);
+-      check_hip(hipGetLastError());
++    if (!impl_->geometry.empty()) {
++      void* native_stream = nullptr;
++      TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
++      auto stream = static_cast<hipStream_t>(native_stream);
++      bool p010 = source_pool->sw_format == AV_PIX_FMT_P010LE;
++      int bytes = p010 ? 2 : 1;
++      int shift = p010 ? 6 : 0;
++      float unit = p010 ? 256.0f : 1.0f;
++      float black = frame.color_range == AVCOL_RANGE_JPEG ? 0.0f : 16.0f * unit;
++      float neutral = 128.0f * unit;
++      // Unspecified YUV420 siting follows the usual left convention. Explicit
++      // center/top/bottom variants retain their declared sampling phase.
++      float chroma_x = 0.0f, chroma_y = 0.5f;
++      switch (frame.chroma_location) {
++        case AVCHROMA_LOC_UNSPECIFIED:
++        case AVCHROMA_LOC_LEFT: break;
++        case AVCHROMA_LOC_CENTER: chroma_x = 0.5f; break;
++        case AVCHROMA_LOC_TOPLEFT: chroma_y = 0.0f; break;
++        case AVCHROMA_LOC_TOP: chroma_x = 0.5f; chroma_y = 0.0f; break;
++        case AVCHROMA_LOC_BOTTOMLEFT: chroma_y = 1.0f; break;
++        case AVCHROMA_LOC_BOTTOM: chroma_x = 0.5f; chroma_y = 1.0f; break;
++        default: STD_TORCH_CHECK(false, "Unsupported transcode chroma sample location");
++      }
++      std::vector<torch::stable::Tensor> temporaries;
++      int current_width = frame.width, current_height = frame.height;
++      auto data = source.data;
++      auto pitches = source.pitches;
++      for (size_t i = 0; i < impl_->geometry.size(); ++i) {
++        const auto& step = impl_->geometry[i];
++        const auto& dims = step.dims;
++        bool last = i + 1 == impl_->geometry.size();
++        std::array<uint8_t*, 2> target{};
++        std::array<int, 2> target_pitches{};
++        if (last) {
++          target = destination.data;
++          target_pitches = destination.pitches;
++        } else {
++          auto dtype = p010 ? kStableUInt16 : kStableUInt8;
++          temporaries.push_back(torch::stable::empty({dims.height, dims.width}, dtype, std::nullopt, device_));
++          target[0] = static_cast<uint8_t*>(temporaries.back().mutable_data_ptr());
++          temporaries.push_back(torch::stable::empty(
++              {(dims.height + 1) / 2, (dims.width + 1) / 2, 2}, dtype, std::nullopt, device_));
++          target[1] = static_cast<uint8_t*>(temporaries.back().mutable_data_ptr());
++          target_pitches = {dims.width * bytes, ((dims.width + 1) / 2) * 2 * bytes};
++        }
++        PlaneGeometry g;
++        if (step.crop) {
++          auto [left, top] = step.crop->get_origin(FrameDims(current_height, current_width));
++          g.x0 = float(left); g.y0 = float(top);
++        } else if (step.pad) {
++          step.pad->validate(FrameDims(current_height, current_width));
++          g.x0 = -float(step.pad->left()); g.y0 = -float(step.pad->top());
++          g.constant_border = true;
++        } else if (step.rotation == Rotation::CCW90) {
++          g.xx = 0; g.xy = -1; g.x0 = float(current_width - 1);
++          g.yx = 1; g.yy = 0;
++        } else if (step.rotation == Rotation::CW90) {
++          g.xx = 0; g.xy = 1;
++          g.yx = -1; g.yy = 0; g.y0 = float(current_height - 1);
++        } else if (step.rotation == Rotation::ROTATE180) {
++          g.xx = -1; g.x0 = float(current_width - 1);
++          g.yy = -1; g.y0 = float(current_height - 1);
++        } else {
++          g.xx = float(current_width) / dims.width; g.yy = float(current_height) / dims.height;
++          g.x0 = (g.xx - 1) / 2; g.y0 = (g.yy - 1) / 2;
++        }
++        PlaneGeometry uv = g;
++        uv.x0 = (g.xx * chroma_x + g.xy * chroma_y + g.x0 - chroma_x) / 2;
++        uv.y0 = (g.yx * chroma_x + g.yy * chroma_y + g.y0 - chroma_y) / 2;
++        launch_geometry_plane(data[0], target[0], bytes, shift, current_width, current_height,
++            dims.width, dims.height, 1, pitches[0], target_pitches[0], g, black, stream);
++        check_hip(hipGetLastError());
++        launch_geometry_plane(data[1], target[1], bytes, shift, (current_width + 1) / 2, (current_height + 1) / 2,
++            (dims.width + 1) / 2, (dims.height + 1) / 2, 2, pitches[1], target_pitches[1], uv, neutral, stream);
++        check_hip(hipGetLastError());
++        data = target; pitches = target_pitches;
++        current_width = dims.width; current_height = dims.height;
++      }
++      STD_TORCH_CHECK(current_width == context->width && current_height == context->height,
++                      "Transcode geometry output dimensions disagree with encoder");
++      check_hip(hipStreamSynchronize(stream));
+     } else {
+-      launch_resize_uint8(source.data[0], destination.data[0], temporary,
+-          frame.width, frame.height, context->width, context->height, 1,
+-          source.pitches[0], destination.pitches[0], stream);
+-      check_hip(hipGetLastError());
+-      launch_resize_uint8(source.data[1], destination.data[1], temporary,
+-          (frame.width + 1) / 2, (frame.height + 1) / 2, context->width / 2, context->height / 2, 2,
+-          source.pitches[1], destination.pitches[1], stream);
+-      check_hip(hipGetLastError());
++      auto scratch = torch::stable::empty(
++          {frame.height, context->width}, kStableFloat32, std::nullopt, device_);
++      auto* temporary = static_cast<float*>(scratch.mutable_data_ptr());
++      void* native_stream = nullptr;
++      TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
++      auto stream = static_cast<hipStream_t>(native_stream);
++      if (source_pool->sw_format == AV_PIX_FMT_P010LE) {
++        launch_resize_uint16(reinterpret_cast<const uint16_t*>(source.data[0]),
++            reinterpret_cast<uint16_t*>(destination.data[0]), temporary,
++            frame.width, frame.height, context->width, context->height, 1,
++            source.pitches[0], destination.pitches[0], stream, 6);
++        check_hip(hipGetLastError());
++        launch_resize_uint16(reinterpret_cast<const uint16_t*>(source.data[1]),
++            reinterpret_cast<uint16_t*>(destination.data[1]), temporary,
++            (frame.width + 1) / 2, (frame.height + 1) / 2, context->width / 2, context->height / 2, 2,
++            source.pitches[1], destination.pitches[1], stream, 6);
++        check_hip(hipGetLastError());
++      } else {
++        launch_resize_uint8(source.data[0], destination.data[0], temporary,
++            frame.width, frame.height, context->width, context->height, 1,
++            source.pitches[0], destination.pitches[0], stream);
++        check_hip(hipGetLastError());
++        launch_resize_uint8(source.data[1], destination.data[1], temporary,
++            (frame.width + 1) / 2, (frame.height + 1) / 2, context->width / 2, context->height / 2, 2,
++            source.pitches[1], destination.pitches[1], stream);
++        check_hip(hipGetLastError());
++      }
++      check_hip(hipStreamSynchronize(stream));
+     }
+-    // Decoder and encoder can recycle these surfaces only after both passes.
+-    check_hip(hipStreamSynchronize(stream));
++    // Both GPU paths complete before VAAPI can recycle or consume the surfaces.
++  }
++  ret->sample_aspect_ratio = context->sample_aspect_ratio;
++  if (!impl_->geometry.empty()) {
++    av_frame_remove_side_data(ret.get(), AV_FRAME_DATA_DISPLAYMATRIX);
+   }
+   return ret;
+ }
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.h b/src/torchcodec/_core/VaapiHipDeviceInterface.h
+index 31c744d..eec1791 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.h
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.h
+@@ -26,6 +26,7 @@ class VaapiHipDeviceInterface final : public VaapiDeviceInterface {
+       const torch::stable::Tensor& tensor, int frame_index, AVCodecContext* context) override;
+   void setup_hardware_frame_context_for_transcoding(AVCodecContext* context, const AVFrame& frame) override;
+   UniqueAVFrame prepare_hardware_frame_for_encoding(const AVFrame& frame, AVCodecContext* context) override;
++  void set_transcode_transforms(const std::vector<std::unique_ptr<Transform>>& transforms) override;
+   std::string get_details() override;
+ 
+  private:
+diff --git a/src/torchcodec/_core/custom_ops.cpp b/src/torchcodec/_core/custom_ops.cpp
+index ba3ad2f..ace1c22 100644
+--- a/src/torchcodec/_core/custom_ops.cpp
++++ b/src/torchcodec/_core/custom_ops.cpp
+@@ -154,7 +154,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(torchcodec_ns, m) {
+   m.def(
+       "streaming_encoder_add_frames(Tensor(a!) encoder, Tensor frames, int stream_index) -> ()");
+   m.def("_transcode_video_file_like(str source, int file_like_context, str format, str device, str codec, "
+-        "int? width, int? height, int? stream_index, int qp, bool drop_audio) -> (int, int, int, int, int, float)");
++        "int? width, int? height, int? stream_index, int qp, bool drop_audio, "
++        "str transform_specs=\"\") -> (int, int, int, int, int, float)");
+   m.def(
+       "streaming_encoder_add_samples(Tensor(a!) encoder, Tensor samples, int stream_index) -> ()");
+   m.def("set_nvdec_cache_capacity(int capacity) -> ()");
+@@ -2180,13 +2181,19 @@ void streaming_encoder_open_file_like(
+ TranscodeResult _transcode_video_file_like(
+     const std::string& source, int64_t file_like_context, const std::string& format,
+     const std::string& device, const std::string& codec, std::optional<int64_t> width,
+-    std::optional<int64_t> height, std::optional<int64_t> stream_index, int64_t qp, bool drop_audio) {
++    std::optional<int64_t> height, std::optional<int64_t> stream_index, int64_t qp, bool drop_audio,
++    const std::string& transform_specs) {
+   // Adopt callbacks before validation so Python context ownership cannot leak on errors.
+   auto io = adopt_file_like_context(file_like_context);
+   auto holder = std::make_unique<AVIOContextHolder>(std::move(io), true);
++  std::vector<std::unique_ptr<Transform>> transforms;
++  for (auto* transform : make_transforms(transform_specs)) {
++    transforms.emplace_back(transform);
++  }
+   return transcode_video(source, std::move(holder), format, device, codec,
+       validate_optional_int64_to_int(width, "width"), validate_optional_int64_to_int(height, "height"),
+-      validate_optional_int64_to_int(stream_index, "stream_index"), validate_int64_to_int(qp, "qp"), drop_audio);
++      validate_optional_int64_to_int(stream_index, "stream_index"), validate_int64_to_int(qp, "qp"),
++      drop_audio, std::move(transforms));
+ }
+ 
+ int64_t streaming_encoder_add_audio_stream(
+diff --git a/src/torchcodec/encoders/_transcode.py b/src/torchcodec/encoders/_transcode.py
+index 754d99f..7f20160 100644
+--- a/src/torchcodec/encoders/_transcode.py
++++ b/src/torchcodec/encoders/_transcode.py
+@@ -19,12 +19,29 @@ class TranscodeResult:
+     resized_frames: int
+     duration_seconds: float
+ 
++    @property
++    def processed_frames(self):
++        """Frames processed by resize/crop/rotate/pad, as opposed to forwarding.
++
++        ``resized_frames`` remains the compatible name for the same counter.
++        """
++        ret = self.resized_frames
++        return ret
++
+ 
+ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+-                    size=None, stream_index=None, qp=18, audio="error") -> TranscodeResult:
++                    size=None, stream_index=None, qp=18, audio="error", transforms=None) -> TranscodeResult:
+     """Transcode one local progressive SDR or supported HDR stream on the GPU.
+ 
+-    ``size`` is an optional (height, width) pair for GPU Y/UV bilinear resize.
++    ``transforms`` accepts ordered Crop, CenterCrop, RandomCrop, Rotate, Resize
++    and ResizeAspect operations. Container metadata rotation runs first. Geometry
++    operates directly on Y/UV planes with chroma phase retained; it is not an
++    RGB-domain transform. ``size`` adds a final (height, width) stretch resize.
++    Without pixel transforms, decoded surfaces are forwarded when dimensions
++    match; source pixel-aspect ratio is preserved. Resize/ResizeAspect produces
++    square-pixel output. Crop preserves pixel shape; quarter-turns invert it.
++    A positive ``qp`` explicitly selects VAAPI quantization; for HEVC, zero is
++    FFmpeg's automatic-quality sentinel and does not mean lossless encoding.
+     Timestamps are rebased to zero while preserving their intervals, including
+     variable frame rate. Colour metadata is preserved; no colour conversion or
+     frame-rate conversion is performed. ``audio='drop'`` explicitly permits
+@@ -38,7 +55,11 @@ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+     P010 needs a 10-bit-capable encoder. PQ/HLG HDR preservation requires P010,
+     BT2020 nonconstant-luminance and HEVC; supported static HDR metadata is kept.
+     This does not tone-map, linearize or convert colour primaries. Dynamic HDR,
+-    rotation, non-square pixels, interlacing and dynamic formats are rejected.
++    interlacing and dynamic dimensions/colour/pixel-shape formats are rejected.
++    Unspecified 4:2:0 chroma location follows the usual left-sited convention;
++    explicit left/center/top/bottom positions are retained. Letterbox bars use
++    full/limited-range neutral YUV black. Static HDR side data is retained
++    without recomputing content-light statistics after spatial transforms.
+     """
+     source = Path(source)
+     destination = Path(destination)
+@@ -66,12 +87,26 @@ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+     if not output_format:
+         raise ValueError("destination needs a video container extension")
+     load_core_libraries()
++    transform_specs = ""
++    if transforms:
++        # Header-only preflight, without a second frame scan or software decode.
++        from torchcodec.decoders._blocks import Demuxer
++        from torchcodec.transforms._decoder_transforms import _make_transform_specs
++        demuxer = Demuxer(source, streams="video" if stream_index is None else stream_index)
++        try:
++            metadata = demuxer.streams[0].metadata
++            transform_specs = _make_transform_specs(transforms, (metadata.height, metadata.width),
++                pixel_aspect_ratio=metadata.pixel_aspect_ratio, rotation=metadata.rotation)
++        finally:
++            # Break Demuxer<->Stream ownership cycles, including invalid-plan errors.
++            demuxer.streams = ()
++        del metadata, demuxer
+     operation = torch.ops.torchcodec_ns._transcode_video_file_like.default
+     # Exclusive creation protects source and previous results, including symlinks.
+     with destination.open("xb") as output:
+         try:
+             result = operation(str(source), create_file_like_context(output, True), output_format,
+-                               str(target), codec, width, height, stream_index, qp, audio == "drop")
++                               str(target), codec, width, height, stream_index, qp, audio == "drop", transform_specs)
+         except BaseException:
+             output.close()
+             destination.unlink()
+diff --git a/test/test_vaapi_hip_transcode.py b/test/test_vaapi_hip_transcode.py
+index d60c20f..a16ec0c 100644
+--- a/test/test_vaapi_hip_transcode.py
++++ b/test/test_vaapi_hip_transcode.py
+@@ -233,26 +233,36 @@ def test_hdr_h264_rejected(tmp_path):
+     assert not destination.exists()
+ 
+ 
+-def test_rotation_rejected(tmp_path):
++def test_metadata_rotation_supported(tmp_path):
+     source = ROOT / "test/resources/nasa_13013_rotated.mp4"
+     probe = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream_side_data=rotation", "-of", "json", str(source)], text=True))
+     assert any(abs(entry.get("rotation", 0)) == 90 for entry in probe["streams"][0]["side_data_list"])
+     destination = tmp_path / "rotated.mkv"
+-    with pytest.raises(RuntimeError, match="rotated video"):
+-        transcode_video(source, destination, device=DEVICE, audio="drop")
+-    assert not destination.exists()
++    result = transcode_video(source, destination, device=DEVICE, audio="drop")
++    original = VideoDecoder(source)
++    decoded = VideoDecoder(destination)
++    assert result.num_frames == len(original) == len(decoded)
++    assert result.forwarded_frames == 0 and result.resized_frames == result.num_frames
++    for index in [0, 3, 9]:
++        expected, actual = original[index].float(), decoded[index].float()
++        assert actual.shape == expected.shape
++        mse = (actual - expected).square().mean().item()
++        assert mse == 0 or 10 * __import__("math").log10(255**2 / mse) > 32
+ 
+ 
+ @pytest.mark.parametrize("aspect", ["2/1", "1/2"])
+-def test_non_square_pixels_rejected(clips, tmp_path, aspect):
++def test_non_square_pixels_preserved(clips, tmp_path, aspect):
+     source = tmp_path / "aspect.mp4"
+     subprocess.run(["ffmpeg", "-v", "error", "-n", "-i", str(clips[256, 256]), "-vf", f"setsar={aspect}",
+         "-c:v", "libx264", "-threads", "2", str(source)], capture_output=True, check=True)
+     destination = tmp_path / "aspect.mkv"
+-    with pytest.raises(RuntimeError, match="square pixels"):
+-        transcode_video(source, destination, device=DEVICE)
+-    assert not destination.exists()
++    result = transcode_video(source, destination, device=DEVICE)
++    assert result.num_frames == result.forwarded_frames == 12
++    metadata = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json",
++                                                  str(destination)]))["streams"][0]
++    assert metadata["sample_aspect_ratio"] == aspect.replace("/", ":")
++    assert_output(source, destination)
+ 
+ 
+ def test_existing_cpu_packet_decoder_constructor(clips):
+diff --git a/test/test_vaapi_hip_transcode_geometry.py b/test/test_vaapi_hip_transcode_geometry.py
+new file mode 100644
+index 0000000..1afedf2
+--- /dev/null
++++ b/test/test_vaapi_hip_transcode_geometry.py
+@@ -0,0 +1,286 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""Direct YUV geometry checked with independent CPU grid sampling and file decode."""
++import gc
++import json
++import math
++import os
++import subprocess
++
++import pytest
++import torch
++import torch.nn.functional as F
++from torchcodec.encoders import transcode_video
++from torchcodec.transforms import Crop, Resize, ResizeAspect, Rotate
++from .test_vaapi_hip_formats import clips, hdr_clips  # noqa: F401
++
++pytestmark = pytest.mark.skipif(not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test")
++DEVICE = os.environ.get("TORCHCODEC_HIP_TEST_DEVICE", "cuda:0")
++
++
++def probe(path):
++    ret = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-show_frames",
++                                             "-of", "json", str(path)]))
++    return ret
++
++
++def output_planes(path, height, width, depth=10):
++    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-pix_fmt",
++                          "yuv420p10le" if depth == 10 else "yuv420p", "-f", "rawvideo", "-"],
++                         check=True, capture_output=True).stdout
++    samples = torch.frombuffer(bytearray(raw), dtype=torch.uint16 if depth == 10 else torch.uint8).double()
++    samples = samples.reshape(-1, height * width * 3 // 2)
++    y = samples[:, :height * width].reshape(-1, 1, height, width)
++    uv = samples[:, height * width:].reshape(-1, 2, height // 2, width // 2)
++    ret = (y, uv)
++    return ret
++
++
++def sample(plane, xx, yy, neutral=0, padding="border"):
++    height, width = plane.shape[-2:]
++    grid = torch.stack((xx * 2 / (width - 1) - 1, yy * 2 / (height - 1) - 1), -1)
++    grid = grid[None].expand(len(plane), -1, -1, -1)
++    result = F.grid_sample(plane - neutral, grid, mode="bilinear", align_corners=True, padding_mode=padding) + neutral
++    ret = (result + .5).floor()
++    return ret
++
++
++def crop_reference(planes, top, left, height, width):
++    y, uv = planes
++    rows, columns = torch.meshgrid(torch.arange((height + 1) // 2, dtype=torch.float64),
++                                  torch.arange((width + 1) // 2, dtype=torch.float64), indexing="ij")
++    ret = (y[:, :, top:top + height, left:left + width], sample(uv, columns + left / 2, rows + top / 2))
++    return ret
++
++
++def rotate_reference(planes, angle):
++    y, uv = planes
++    height, width = y.shape[-2:]
++    turn = angle % 360
++    oh, ow = (width, height) if turn % 180 else (height, width)
++    rows, columns = torch.meshgrid(torch.arange(oh // 2, dtype=torch.float64),
++                                  torch.arange(ow // 2, dtype=torch.float64), indexing="ij")
++    # Left-sited samples have luma coordinates (2*x, 2*y+1/2). These literal
++    # inverse positions account for their phase after each right-angle turn.
++    if turn == 90:
++        xx, yy = width / 2 - .75 - rows, columns - .25
++    elif turn == 180:
++        xx, yy = width / 2 - .5 - columns, height / 2 - 1 - rows
++    else:
++        xx, yy = rows + .25, height / 2 - .75 - columns
++    ret = (torch.rot90(y, angle // 90, (-2, -1)), sample(uv, xx, yy))
++    return ret
++
++
++def assert_yuv_close(actual, expected, maximum=1023):
++    for a, b in zip(actual, expected):
++        assert a.shape == b.shape
++        mse = (a - b).square().mean().item()
++        assert mse == 0 or 10 * math.log10(maximum**2 / mse) > 40
++
++
++@pytest.mark.parametrize("width,height", [(320, 320), (321, 320), (320, 321), (321, 321)])
++@pytest.mark.parametrize("angle", [0, 90, 180, 270])
++def test_p010_odd_crop_and_rotation(clips, tmp_path, width, height, angle):
++    source, raw = clips(width, height, colour=True)
++    path = tmp_path / "geometry.mkv"
++    transforms = [Crop((256, 256), top=1, left=3)]
++    if angle:
++        transforms.append(Rotate(angle))
++    result = transcode_video(source, path, device=DEVICE, codec="hevc_vaapi", qp=1, transforms=transforms)
++    assert result.num_frames == result.resized_frames == 12 and result.forwarded_frames == 0
++    planes = (torch.stack([f[0] for f in raw])[:, None].double(),
++              torch.stack([torch.stack(f[1:]) for f in raw]).double())
++    expected = crop_reference(planes, 1, 3, 256, 256)
++    if angle:
++        expected = rotate_reference(expected, angle)
++    assert_yuv_close(output_planes(path, 256, 256), expected)
++    metadata = probe(path)
++    assert metadata["streams"][0]["pix_fmt"] == "yuv420p10le"
++    assert metadata["streams"][0]["sample_aspect_ratio"] == "1:1"
++    for i, frame in enumerate(metadata["frames"]):
++        assert abs(float(frame["best_effort_timestamp_time"]) - i / 24) < 0.0011
++    assert not any("rotation" in data for data in metadata["streams"][0].get("side_data_list", []))
++
++
++@pytest.mark.parametrize("mode,scaled", [("fit", (254, 256)), ("fill", (256, 258))])
++def test_p010_aspect_upscale_and_bars(clips, tmp_path, mode, scaled):
++    source, raw = clips(129, 128, colour=True)
++    path = tmp_path / "aspect.mkv"
++    result = transcode_video(source, path, device=DEVICE, codec="hevc_vaapi", qp=1,
++                             transforms=[ResizeAspect((256, 256), mode=mode)])
++    assert result.width == result.height == 256
++    decoded = output_planes(path, 256, 256)
++    y = torch.stack([f[0] for f in raw])[:, None].double()
++    uv = torch.stack([torch.stack(f[1:]) for f in raw]).double()
++    sh, sw = scaled
++    rows, columns = torch.meshgrid(torch.arange(sh, dtype=torch.float64),
++                                  torch.arange(sw, dtype=torch.float64), indexing="ij")
++    expected_y = sample(y, (columns + .5) * 129 / sw - .5, (rows + .5) * 128 / sh - .5)
++    ur, uc = torch.meshgrid(torch.arange((sh + 1) // 2, dtype=torch.float64),
++                           torch.arange((sw + 1) // 2, dtype=torch.float64), indexing="ij")
++    expected_uv = sample(uv, uc * 129 / sw + (129 / sw - 1) / 4,
++                         ur * 128 / sh + (128 / sh - 1) / 2)
++    if mode == "fit":
++        # One luma row of black on each side; UV phase shifts by half a row.
++        expected_y = F.pad(expected_y, (0, 0, 1, 1), value=64)
++        rr, cc = torch.meshgrid(torch.arange(128, dtype=torch.float64),
++                               torch.arange(128, dtype=torch.float64), indexing="ij")
++        expected_uv = sample(expected_uv, cc, rr - .5, neutral=512, padding="zeros")
++    else:
++        expected_y = expected_y[:, :, :, 1:257]
++        rr, cc = torch.meshgrid(torch.arange(128, dtype=torch.float64),
++                               torch.arange(128, dtype=torch.float64), indexing="ij")
++        expected_uv = sample(expected_uv, cc + .5, rr)
++    assert_yuv_close(decoded, (expected_y, expected_uv))
++
++
++def test_failed_geometry_removes_only_new_output(clips, tmp_path):
++    source, _ = clips(128, 128)
++    path = tmp_path / "invalid.mkv"
++    with pytest.raises(RuntimeError, match="out of bounds"):
++        transcode_video(source, path, device=DEVICE, codec="hevc_vaapi",
++                        transforms=[Crop((127, 127), top=2, left=2)])
++    assert not path.exists()
++
++
++@pytest.mark.parametrize("depth", [8, 10])
++@pytest.mark.parametrize("angle", [90, 180, 270])
++def test_explicit_center_siting_retained(clips, tmp_path, depth, angle):
++    source, _ = clips(256, 256, colour=True)
++    tagged = tmp_path / "center.mp4"
++    codec = "libx264" if depth == 8 else "libx265"
++    options = ["-qp", "1", "-x264-params", "chromaloc=1:threads=2"] if depth == 8 else [
++        "-x265-params", "qp=1:chromaloc=1:pools=1:log-level=error"]
++    subprocess.run(["ffmpeg", "-v", "error", "-i", str(source), "-pix_fmt",
++                    "yuv420p" if depth == 8 else "yuv420p10le", "-c:v", codec, *options,
++                    "-vf", "setsar=2/1", "-chroma_sample_location", "center", str(tagged)],
++                   check=True, capture_output=True)
++    assert probe(tagged)["streams"][0]["chroma_location"] == "center"
++    expected = tuple(torch.rot90(p, angle // 90, (-2, -1)) for p in output_planes(tagged, 256, 256, depth))
++    path = tmp_path / "result.mkv"
++    transcode_video(tagged, path, device=DEVICE, codec="h264_vaapi" if depth == 8 else "hevc_vaapi", qp=1,
++                    transforms=[Rotate(angle)])
++    assert probe(path)["streams"][0]["chroma_location"] == "center"
++    assert probe(path)["streams"][0]["sample_aspect_ratio"] == ("1:2" if angle % 180 else "2:1")
++    assert_yuv_close(output_planes(path, 256, 256, depth), expected, (1 << depth) - 1)
++
++
++@pytest.mark.parametrize("full", [False, True])
++def test_p010_letterbox_black_and_neutral_values(clips, tmp_path, full):
++    source, _ = clips(129, 128, full=full, colour=True)
++    path = tmp_path / "bars.mkv"
++    transcode_video(source, path, device=DEVICE, codec="hevc_vaapi", qp=1,
++                    transforms=[ResizeAspect((256, 256), pixel_aspect_ratio=(2, 1))])
++    y, uv = output_planes(path, 256, 256)
++    assert (y[:, :, :50] - (0 if full else 64)).abs().max() <= 2
++    assert (uv[:, :, :25] - 512).abs().max() <= 2
++    assert probe(path)["streams"][0]["color_range"] == ("pc" if full else "tv")
++
++
++def test_geometry_preflight_and_gpu_sessions_release_fds(clips, tmp_path):
++    source, _ = clips(129, 128)
++    transforms = [ResizeAspect((256, 256))]
++    transcode_video(source, tmp_path / "warm.mkv", device=DEVICE, codec="hevc_vaapi", transforms=transforms)
++    gc.collect()
++    before = len(os.listdir("/proc/self/fd"))
++    current = torch.cuda.current_device()
++    stream = torch.cuda.Stream(device=DEVICE)
++    with torch.cuda.stream(stream):
++        for index in range(8):
++            path = tmp_path / f"session-{index}.mkv"
++            if index % 2:
++                with pytest.raises(ValueError, match="exceed"):
++                    transcode_video(source, path, device=DEVICE, codec="hevc_vaapi",
++                        transforms=[ResizeAspect((256, 256), mode="fill", pixel_aspect_ratio=(2**40, 1))])
++                assert not path.exists()
++            else:
++                result = transcode_video(source, path, device=DEVICE, codec="hevc_vaapi", transforms=transforms)
++                assert result.processed_frames == 12
++    gc.collect()
++    assert torch.cuda.current_device() == current
++    assert len(os.listdir("/proc/self/fd")) <= before + 2
++
++
++@pytest.mark.parametrize("transfer", ["smpte2084", "arib-std-b67"])
++def test_hdr_metadata_with_crop_rotation_letterbox(hdr_clips, tmp_path, transfer):
++    source = hdr_clips[transfer]
++    path = tmp_path / "hdr-geometry.mkv"
++    result = transcode_video(source, path, device=DEVICE, codec="hevc_vaapi", transforms=[
++        Crop((111, 177), top=7, left=9), Rotate(90), ResizeAspect((256, 256))])
++    assert result.processed_frames == result.num_frames == 12
++    original, actual = probe(source), probe(path)
++    for field in ("color_space", "color_transfer", "color_primaries", "color_range", "pix_fmt"):
++        assert actual["streams"][0][field] == original["streams"][0][field]
++    assert actual["streams"][0]["width"] == actual["streams"][0]["height"] == 256
++    if transfer == "smpte2084":
++        kinds = {"Mastering display metadata", "Content light level metadata"}
++        expected = {d["side_data_type"]: d for d in original["frames"][0]["side_data_list"]
++                    if d["side_data_type"] in kinds}
++        encoded = {d["side_data_type"]: d for d in actual["frames"][0]["side_data_list"]}
++        assert len(expected) == 2
++        for kind, data in expected.items():
++            assert encoded[kind] == data
++
++
++def test_p010_av1_geometry(clips, tmp_path):
++    if "MI210" in torch.cuda.get_device_name(DEVICE):
++        pytest.skip("MI210 does not expose AV1 hardware encoding")
++    source, raw = clips(321, 321, colour=True)
++    path = tmp_path / "av1-geometry.mkv"
++    result = transcode_video(source, path, device=DEVICE, codec="av1_vaapi", qp=1,
++                             transforms=[Crop((256, 256), top=1, left=3), Rotate(90)])
++    planes = (torch.stack([f[0] for f in raw])[:, None].double(),
++              torch.stack([torch.stack(f[1:]) for f in raw]).double())
++    expected = rotate_reference(crop_reference(planes, 1, 3, 256, 256), 90)
++    assert_yuv_close(output_planes(path, 256, 256), expected)
++    assert result.processed_frames == 12
++    assert probe(path)["streams"][0]["codec_name"] == "av1"
++    assert probe(path)["streams"][0]["pix_fmt"] == "yuv420p10le"
++
++
++@pytest.mark.parametrize("height,width,scaled", [(255, 255, (256, 256)), (255, 256, (256, 258)),
++                                              (256, 255, (258, 256)), (256, 256, (256, 256))])
++def test_all_intermediate_crop_parities(clips, tmp_path, height, width, scaled):
++    source, raw = clips(321, 321, colour=True)
++    path = tmp_path / "odd-intermediate.mkv"
++    transcode_video(source, path, device=DEVICE, codec="hevc_vaapi", qp=1,
++                    transforms=[Crop((height, width), top=1, left=3), ResizeAspect((256, 256), mode="fill")])
++    planes = (torch.stack([f[0] for f in raw])[:, None].double(),
++              torch.stack([torch.stack(f[1:]) for f in raw]).double())
++    y, uv = crop_reference(planes, 1, 3, height, width)
++    sh, sw = scaled
++    rows, columns = torch.meshgrid(torch.arange(sh, dtype=torch.float64),
++                                  torch.arange(sw, dtype=torch.float64), indexing="ij")
++    expected_y = sample(y, (columns + .5) * width / sw - .5, (rows + .5) * height / sh - .5)
++    ur, uc = torch.meshgrid(torch.arange((sh + 1) // 2, dtype=torch.float64),
++                           torch.arange((sw + 1) // 2, dtype=torch.float64), indexing="ij")
++    expected_uv = sample(uv, uc * width / sw + (width / sw - 1) / 4,
++                         ur * height / sh + (height / sh - 1) / 2)
++    expected = crop_reference((expected_y, expected_uv), round((sh - 256) / 2),
++                              round((sw - 256) / 2), 256, 256)
++    assert_yuv_close(output_planes(path, 256, 256), expected)
++
++
++def test_metadata_rotation_and_auto_sar_display_shape(tmp_path):
++    source, rotated = tmp_path / "wide-pixels.webm", tmp_path / "rotated.mp4"
++    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
++        "color=c=white:size=192x128:rate=24,setsar=2/1", "-frames:v", "12", "-c:v", "libvpx-vp9",
++        "-lossless", "1", "-cpu-used", "8", "-color_range", "tv", str(source)], check=True, capture_output=True)
++    subprocess.run(["ffmpeg", "-v", "error", "-display_rotation", "90", "-i", str(source),
++                    "-c", "copy", str(rotated)], check=True, capture_output=True)
++    assert probe(rotated)["streams"][0]["sample_aspect_ratio"] == "2:1"
++    path = tmp_path / "square-pixels.mkv"
++    result = transcode_video(rotated, path, device=DEVICE, codec="hevc_vaapi", qp=1,
++                             transforms=[ResizeAspect((256, 256))])
++    assert result.processed_frames == result.num_frames == 12
++    y, uv = output_planes(path, 256, 256, depth=8)
++    # Display aspect3:1 becomes1:3 after rotation. Fit gives256x85, with85/86 bars.
++    assert (y[:, :, :, :80] - 16).abs().max() <= 2
++    assert (y[:, :, :, 90:165] - 235).abs().max() <= 2
++    assert (y[:, :, :, 175:] - 16).abs().max() <= 2
++    assert (uv - 128).abs().max() <= 2
++    metadata = probe(path)["streams"][0]
++    assert metadata["sample_aspect_ratio"] == "1:1"
++    assert not any("rotation" in d for d in metadata.get("side_data_list", []))
+diff --git a/tools/vaapi/README.md b/tools/vaapi/README.md
+index 7114a7b..f219159 100644
+--- a/tools/vaapi/README.md
++++ b/tools/vaapi/README.md
+@@ -8,6 +8,9 @@ mastering-display/content-light metadata is preserved. Explicit HDR linearizatio
+ and SDR rendering tensor functions are documented in the final format section.
+ The original baseline descriptions below apply to their specific stages.
+ 
++Direct Y/UV transcoding also accepts the geometry list, including odd intermediate
++rectangles, chroma phase and pixel-shape metadata. See the final transcode section.
++
+ Decoder geometry now includes explicit/center/random crops, right-angle Rotate,
+ and ResizeAspect fit/fill with automatic or explicit pixel shape. See the aspect
+ section below; early checkpoint limitations are historical.
+@@ -637,3 +640,73 @@ aspect/rotation planning; GPU pixels remain on GPU.
+ interpolation/grid references, P010 precision, source parity, bars, SAR2:1 and1:2,
+ rotation order and half-angle metadata rounding are covered. Earlier crop/resize
+ cases remain valid. Build/runtime validation uses the full patch series at31c3b0b.
++
++
++### Direct Y/UV transcoding with geometry
++
++```python
++result = transcode_video(source, destination, device="cuda:0", codec="hevc_vaapi",
++    transforms=[Crop((711, 1271), top=1, left=3), Rotate(90),
++                ResizeAspect((512, 512), mode="fit")])
++```
++
++The optional transform list supports Crop, CenterCrop, RandomCrop, Rotate, Resize
++and ResizeAspect. Metadata rotation runs first; size, if supplied, adds a final
++stretch. Random crop remains fixed for the entire stream. Python performs a
++header-only planning preflight, with deterministic Demuxer/Stream-cycle cleanup.
++No second frame scan, CPU RGB conversion or pixel-array host staging is used.
++
++Forwarding retains the decoder surface and display context when no pixel operation
++is needed. The existing size-only separable resize path is retained. Explicit
++geometry processes Y and UV directly in HIP, with packed intermediate GPU planes
++and one final encoder-surface write. All allocations/imports survive current-stream
++completion before VAAPI submission. Encoder/decoder use the same display context.
++processed_frames aliases the compatible resized_frames counter for all geometry;
++forwarded_frames counts actual surface forwarding.
++
++The generic affine plane sampler uses widened triangle antialiasing for reduction
++and bilinear sampling otherwise. It preserves declared left/center/top/bottom
++chroma positions through odd crops, rotations and resize. Unspecified4:2:0 siting
++uses the usual left convention. Luma dimensions, not rounded chroma dimensions,
++define the mapping; ceil chroma sizes cover odd intermediate rectangles. Clamp
++extension is normalized at image edges. Padding extends Y/UV with neutral black
++(full/limited range); chroma can blend across odd bar boundaries as required by
++subsampling. P010 is quantized to ten bits after each operation and retains zero
++low six bits. This is YUV-domain geometry, not pixel-identical RGB-domain resizing.
++
++No-transform output preserves source pixel shape, crops retain it, rotations
++invert it, and resize defines square output. Output display-matrix side data is
++removed after burned-in rotation. Timestamps, colour tags and static HDR data
++are preserved. Static content-light statistics are copied, not recomputed after
++spatial changes. Existing HDR/codec restrictions, progressive/static-format guards,
++exclusive output creation, cleanup and final encoder-alignment limits still apply.
++
++FFmpeg6.1 VAAPI HEVC qp=0 is automatic quality, not lossless. Positive qp explicitly
++selects quantization. Precision geometry tests use qp1, retaining their40dB YUV
++threshold; software lossless H264 High444Predictive is not a supported test input
++on this hardware. Input reference fixtures use supported profiles instead.
++
++Validation: full regressions464pass GPU0/461pass+3 AV1 skips GPU1, plus eight new
++HDR/parity/AV1/rotated-SAR cases (all GPU0 pass; seven GPU1 pass/one AV1 skip).
++Total472pass GPU0 and468pass/four unsupported AV1 skips GPU1;59 CPU cases pass.
++Independent CPU grid/interpolation references cover actual coded10-bit YUV, odd
++source/crop parities, left/center phase,8/10-bit output, full/limited black, exact
++static HDR metadata, display shape, timestamps and FD/device/stream lifetime.
++216 native storage/filter/canary cases pass across both GPUs, including thin planes,
++odd pitches/offsets, constant borders and P010 low bits.
++
++216 new timing records include108 full file-transcode and108 decode geometry runs,
++with warmup, three repeats, explicit synchronization and one CPU thread. Inputs
++are24-frame720p/1440p/4K clips, with commands/hashes retained. Decoder construction
++is outside decode timing. Transcode includes header preflight, open, decode, GPU
++geometry, hardware encode, flush, close and file IO. Output size is512square for
++geometry/resize, source size for forwarding; those are different workloads.
++Four-K crop+rotation+fit median throughput:142.1fps W7900,79.8fps MI210. The general
++phase-aware path is slower than the preserved size-only separable resize control
++(170.0/87.7fps for4K->512square); sampling semantics also differ. Weight caching/
++separable optimization remains future work. These are new precision/geometry
++workloads, not a rerun of the full res_1 or res_4 throughput baselines.
++
++See torchcodec_tests/res_6 for the tested wheel, all nine patches, sources, commands,
++inputs/outputs, logs, numeric references and checksums. Runtime uses FFmpeg6.1.1
++and31c3b0b; newer nightly5d9dc35 is checked for patch application only.
