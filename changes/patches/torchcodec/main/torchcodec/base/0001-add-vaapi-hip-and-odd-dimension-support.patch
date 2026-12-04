@@ -1,0 +1,2035 @@
+From 89db09a79fc689380d0d2d340bc858c96c7d5690 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Thu, 3 Dec 2026 12:00:00 -0800
+Subject: [PATCH] Add VAAPI and direct HIP video decoding
+
+- Preserve the validated res_1 implementation.
+- Original upstream base:
+  31c3b0bd65d4950eb6df854b77ecf944cf873f8b
+
+- ENABLE_VAAPI and device_variant="vaapi": FFmpeg VAAPI
+  hardware decoding with an explicit DRM render node,
+  hardware-frame download, lossless NV12->YUV420P
+  layout normalization, existing CPU colour
+  conversion/transforms, and optional RGB tensor copy
+  to a ROCm GPU. No silent software-decoding fallback.
+
+- ENABLE_VAAPI_HIP and device_variant="vaapi_hip":
+  linear VAAPI surfaces exported as DRM PRIME/DMA-BUF
+  objects, cached HIP external-memory imports, same-
+  physical- GPU validation, plane/modifier/bounds
+  validation, and HIP colour conversion directly into a
+  PyTorch tensor on its current stream. Includes
+  synchronization, surface-pool lifetime management,
+  resource cleanup and public backend selection.
+
+- Shared colour-matrix code extracted from CUDA-only
+  helpers; existing kernels compile through HIP. Safe
+  scalar handling covers partial blocks and odd row
+  strides.
+
+- Odd-height HIP chroma interpolation matches FFmpeg's
+  geometry-dependent scaler: vertical bicubic chroma,
+  plus horizontal interpolation when width is also odd.
+  Sparse coefficient tables are generated once per
+  resolution with public swscale on synthetic basis
+  signals, then cached on GPU. Actual decoded pixels
+  stay on GPU. Coefficient precision, boundary behavior
+  and RGB quantization are preserved.
+
+- CMake/environment toggles, required HIP/libva
+  headers, integration tests, benchmark/probe tools and
+  design/build documentation accompany the
+  implementation.
+
+- The optimized backend in this snapshot supports
+  NV12,uint8 output without resizing or transforms.
+  P010/HDR and other output dtypes use the staged path
+  where supported. Top/left cropping is rejected.
+  Hardware codec size limits apply. Odd widths/heights
+  are supported and tested. The CPU reference colour
+  tolerance remains two uint8 levels, unchanged; no
+  tolerance relaxation was used to pass the new cases.
+  NVIDIA CUDA compilation was not available for
+  validation. Tested hardware:gfx1100/gfx90a.
+
+- Package the original raw diff for git am.
+  No source hunks or archived results change.
+- Application checked on nightly 5d9dc35.
+  No rebuild at this newer revision is claimed.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+
+---
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 384cb22..a063a09 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -26,6 +26,22 @@ if(NOT DEFINED Torch_DIR)
+     endif()
+ endif()
+ 
++option(ENABLE_VAAPI "Build experimental VAAPI video decoding backend" OFF)
++option(ENABLE_VAAPI_HIP "Build direct VAAPI/HIP video decoding backend" OFF)
++if(ENABLE_VAAPI_HIP)
++    if(NOT UNIX OR APPLE OR ENABLE_CUDA)
++        message(FATAL_ERROR "ENABLE_VAAPI_HIP requires Linux and ENABLE_CUDA=OFF")
++    endif()
++    set(ENABLE_VAAPI ON)
++    enable_language(HIP)
++    find_package(hip REQUIRED CONFIG)
++    find_package(PkgConfig REQUIRED)
++    pkg_check_modules(VAAPI REQUIRED IMPORTED_TARGET libva)
++endif()
++if(ENABLE_VAAPI AND NOT LINUX)
++    message(FATAL_ERROR "ENABLE_VAAPI currently requires Linux")
++endif()
++
+ add_subdirectory(src/torchcodec/_core)
+ 
+ 
+diff --git a/benchmarks/bench_vaapi.py b/benchmarks/bench_vaapi.py
+new file mode 100644
+index 0000000..ab5b7e9
+--- /dev/null
++++ b/benchmarks/bench_vaapi.py
+@@ -0,0 +1,55 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""Compare CPU, staged VAAPI, and direct VAAPI/HIP decode-to-tensor; use a clip longer than --frames."""
++
++import argparse
++import json
++import time
++
++import torch
++from torchcodec._core.ops import add_video_stream, create_from_file, get_next_frame
++
++
++def measure(path, variant, device, frames):
++    decoder = create_from_file(path)
++    # CPU baseline explicitly copies to the requested GPU, just like VAAPI staging.
++    backend_device = "cpu" if variant == "default" else device
++    add_video_stream(decoder, device=backend_device, device_variant=variant, num_threads=1)
++    if device.startswith("cuda"):
++        torch.cuda.synchronize(device)
++    start = time.perf_counter()
++    for _ in range(frames):
++        frame, _, _ = get_next_frame(decoder)
++        if variant == "default" and device != "cpu":
++            frame = frame.to(device)
++    if device.startswith("cuda"):
++        torch.cuda.synchronize(device)
++    elapsed = time.perf_counter() - start
++    ret = {"variant": variant, "device": device, "frames": frames, "seconds": elapsed, "fps": frames / elapsed}
++    return ret
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("video")
++    parser.add_argument("--device", default="cpu")
++    parser.add_argument("--frames", type=int, default=120)
++    parser.add_argument("--repeats", type=int, default=3)
++    parser.add_argument("--variants", nargs="+", choices=["default", "vaapi", "vaapi_hip"],
++                        default=["default", "vaapi"])
++    args = parser.parse_args()
++    if "vaapi_hip" in args.variants and not args.device.startswith("cuda"):
++        parser.error("vaapi_hip requires a GPU output device")
++    if args.frames <= 0 or args.repeats <= 0:
++        parser.error("--frames and --repeats must be positive")
++    for variant in args.variants:
++        measure(args.video, variant, args.device, min(args.frames, 8))
++    for repeat in range(args.repeats):
++        variants = args.variants if repeat % 2 == 0 else list(reversed(args.variants))
++        for variant in variants:
++            print(json.dumps(measure(args.video, variant, args.device, args.frames)), flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/pyproject.toml b/pyproject.toml
+index 7bc972e..64d265d 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -54,6 +54,8 @@ template = "__version__ = '${version}'"
+ location = "source"
+ 
+ [tool.scikit-build.cmake.define]
++ENABLE_VAAPI = {env = "ENABLE_VAAPI", default = "OFF"}
++ENABLE_VAAPI_HIP = {env = "ENABLE_VAAPI_HIP", default = "OFF"}
+ ENABLE_CUDA = {env = "ENABLE_CUDA", default = ""}
+ TORCHCODEC_DISABLE_COMPILE_WARNING_AS_ERROR = {env = "TORCHCODEC_DISABLE_COMPILE_WARNING_AS_ERROR", default = "OFF"}
+ TORCHCODEC_DISABLE_HOMEBREW_RPATH = {env = "TORCHCODEC_DISABLE_HOMEBREW_RPATH", default = "OFF"}
+diff --git a/src/torchcodec/_core/CMakeLists.txt b/src/torchcodec/_core/CMakeLists.txt
+index b657717..b965279 100644
+--- a/src/torchcodec/_core/CMakeLists.txt
++++ b/src/torchcodec/_core/CMakeLists.txt
+@@ -319,6 +319,14 @@ function(make_torchcodec_libraries
+         list(APPEND core_sources ${TORCHCODEC_DECODER_CORE_CUDA_SOURCES})
+     endif()
+ 
++    if(ENABLE_VAAPI)
++        list(APPEND core_sources VaapiDeviceInterface.cpp)
++    endif()
++    if(ENABLE_VAAPI_HIP)
++        set_source_files_properties(color_conversion.cu PROPERTIES LANGUAGE HIP)
++        list(APPEND core_sources VaapiHipDeviceInterface.cpp ColorConversionMatrix.cpp color_conversion.cu)
++    endif()
++
+     set(core_library_dependencies
+         ${ffmpeg_target}
+         ${TORCH_LIBRARIES}
+@@ -331,6 +339,17 @@ function(make_torchcodec_libraries
+         "${core_library_dependencies}"
+     )
+ 
++    if(ENABLE_VAAPI_HIP)
++        target_compile_definitions(${core_library_name} PRIVATE TORCHCODEC_USE_HIP)
++        target_link_libraries(${core_library_name} PRIVATE hip::host PkgConfig::VAAPI)
++        find_path(TORCHCODEC_HIPCCL_INCLUDE_DIR hip/std/version
++            HINTS "$ENV{ROCM_HOME}/include/hipccl" "${CMAKE_HIP_COMPILER_ROCM_ROOT}/include/hipccl")
++        if(TORCHCODEC_HIPCCL_INCLUDE_DIR)
++            target_include_directories(${core_library_name} SYSTEM PRIVATE ${TORCHCODEC_HIPCCL_INCLUDE_DIR})
++        endif()
++        set_property(TARGET ${core_library_name} PROPERTY HIP_STANDARD 17)
++    endif()
++
+     if(ENABLE_CUDA)
+         # We define USE_CUDA to guard CUDA-specific code paths (e.g.
+         # NVDECCache usage in NVDECCacheConfig.cpp) and because some torch
+diff --git a/src/torchcodec/_core/ColorConversionMatrix.cpp b/src/torchcodec/_core/ColorConversionMatrix.cpp
+new file mode 100644
+index 0000000..6206451
+--- /dev/null
++++ b/src/torchcodec/_core/ColorConversionMatrix.cpp
+@@ -0,0 +1,141 @@
++// Copyright (c) Meta Platforms, Inc. and affiliates.
++// All rights reserved.
++// Licensed under the BSD-style license in the root LICENSE file.
++#include "ColorConversionMatrix.h"
++namespace facebook::torchcodec {
++/* clang-format off */
++// Note: [YUV -> RGB Color Conversion]
++//
++// The color conversion matrix is derived from the color space's luma
++// coefficients (kr, kg, kb) and the color range (full or limited).
++//
++// The forward (RGB -> YUV) transform is:
++//   Y = kr*R + kg*G + kb*B
++//   U = (B - Y) / (2*(1-kb))
++//   V = (R - Y) / (2*(1-kr))
++//
++// Inverting gives the YUV -> RGB matrix. The 4th column of each row encodes
++// all additive offsets (UV centering and, for limited range, the Y pedestal)
++// so that the kernel can apply the matrix directly to raw sample values
++// without any pre-processing.
++//
++// For full range:
++//   Input Y in [0, maxVal], U/V in [0, maxVal] centered at maxVal/2+1.
++//   Output RGB in [0, outScale].
++//
++// For limited (studio) range:
++//   Y in [16*s, 235*s], U/V in [16*s, 240*s] where s = 2^(bitDepth-8).
++//   Mapped to output RGB in [0, outScale].
++//
++// The same formula works for both NV12 (bitDepth=8, outScale=255) and P016
++// (bitDepth=10 or 12, outScale=65535).
++/* clang-format on */
++
++LumaCoefficients get_luma_coefficients(AVColorSpace colorspace) {
++  switch (colorspace) {
++    case AVCOL_SPC_BT709:
++      return {0.2126f, 0.7152f, 0.0722f};
++    case AVCOL_SPC_BT2020_NCL:
++    case AVCOL_SPC_BT2020_CL:
++      return {0.2627f, 0.6780f, 0.0593f};
++    default:
++      // BT.601: default for unspecified colorspace, matching FFmpeg's
++      // swscale behavior (sws_getCoefficients(SWS_CS_DEFAULT) returns
++      // BT.601 coefficients).
++      return {0.299f, 0.587f, 0.114f};
++  }
++}
++
++void compute_color_conversion_matrix(
++    AVColorSpace colorspace,
++    AVColorRange color_range,
++    int bit_depth,
++    float out_scale,
++    float out_matrix[3][4]) {
++  auto [kr, kg, kb] = get_luma_coefficients(colorspace);
++
++  float v_scale = 2.0f * (1.0f - kr);
++  float u_scale = 2.0f * (1.0f - kb);
++  float gu_coeff = -(2.0f * kb * (1.0f - kb)) / kg;
++  float gv_coeff = -(2.0f * kr * (1.0f - kr)) / kg;
++
++  float max_val = static_cast<float>((1 << bit_depth) - 1);
++
++  bool is_full_range = (color_range == AVCOL_RANGE_JPEG);
++
++  if (is_full_range) {
++    float y_scale = out_scale / max_val;
++    float uv_center = static_cast<float>(1 << (bit_depth - 1));
++
++    out_matrix[0][0] = y_scale;
++    out_matrix[0][1] = 0.0f;
++    out_matrix[0][2] = v_scale * out_scale / max_val;
++    out_matrix[0][3] = -v_scale * uv_center * out_scale / max_val;
++
++    out_matrix[1][0] = y_scale;
++    out_matrix[1][1] = gu_coeff * out_scale / max_val;
++    out_matrix[1][2] = gv_coeff * out_scale / max_val;
++    out_matrix[1][3] = -(gu_coeff + gv_coeff) * uv_center * out_scale / max_val;
++
++    out_matrix[2][0] = y_scale;
++    out_matrix[2][1] = u_scale * out_scale / max_val;
++    out_matrix[2][2] = 0.0f;
++    out_matrix[2][3] = -u_scale * uv_center * out_scale / max_val;
++  } else {
++    float s = static_cast<float>(1 << (bit_depth - 8));
++    float y_off = 16.0f * s;
++    float y_range = 219.0f * s;
++    float uv_off = 128.0f * s;
++    float uv_range = 224.0f * s;
++
++    float y_coeff = out_scale / y_range;
++    float uv_coeff_u = out_scale / uv_range;
++    float uv_coeff_v = out_scale / uv_range;
++
++    out_matrix[0][0] = y_coeff;
++    out_matrix[0][1] = 0.0f;
++    out_matrix[0][2] = v_scale * uv_coeff_v;
++    out_matrix[0][3] = -y_coeff * y_off - v_scale * uv_coeff_v * uv_off;
++
++    out_matrix[1][0] = y_coeff;
++    out_matrix[1][1] = gu_coeff * uv_coeff_u;
++    out_matrix[1][2] = gv_coeff * uv_coeff_v;
++    out_matrix[1][3] = -y_coeff * y_off - gu_coeff * uv_coeff_u * uv_off -
++        gv_coeff * uv_coeff_v * uv_off;
++
++    out_matrix[2][0] = y_coeff;
++    out_matrix[2][1] = u_scale * uv_coeff_u;
++    out_matrix[2][2] = 0.0f;
++    out_matrix[2][3] = -y_coeff * y_off - u_scale * uv_coeff_u * uv_off;
++  }
++}
++
++void maybe_update_color_matrix(
++    CachedColorMatrix& cached_color_matrix,
++    AVColorSpace colorspace,
++    AVColorRange color_range,
++    int bit_depth,
++    float out_scale) {
++  if (cached_color_matrix.valid &&
++      cached_color_matrix.colorspace == colorspace &&
++      cached_color_matrix.color_range == color_range &&
++      cached_color_matrix.bit_depth == bit_depth &&
++      cached_color_matrix.out_scale == out_scale) {
++    return;
++  }
++
++  compute_color_conversion_matrix(
++      colorspace,
++      color_range,
++      bit_depth,
++      out_scale,
++      cached_color_matrix.matrix);
++  cached_color_matrix.colorspace = colorspace;
++  cached_color_matrix.color_range = color_range;
++  cached_color_matrix.bit_depth = bit_depth;
++  cached_color_matrix.out_scale = out_scale;
++  cached_color_matrix.valid = true;
++}
++
++
++} // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/ColorConversionMatrix.h b/src/torchcodec/_core/ColorConversionMatrix.h
+new file mode 100644
+index 0000000..a732e81
+--- /dev/null
++++ b/src/torchcodec/_core/ColorConversionMatrix.h
+@@ -0,0 +1,45 @@
++// Copyright (c) Meta Platforms, Inc. and affiliates.
++// All rights reserved.
++// Licensed under the BSD-style license in the root LICENSE file.
++#pragma once
++#include "FFMPEGCommon.h"
++namespace facebook::torchcodec {
++struct LumaCoefficients {
++  float kr, kg, kb;
++};
++
++LumaCoefficients get_luma_coefficients(AVColorSpace colorspace);
++
++struct CachedColorMatrix {
++  AVColorSpace colorspace = AVCOL_SPC_UNSPECIFIED;
++  AVColorRange color_range = AVCOL_RANGE_UNSPECIFIED;
++  int bit_depth = 0;
++  float out_scale = 0;
++  float matrix[3][4] = {};
++  bool valid = false;
++};
++
++// Compute the YUV -> RGB color conversion matrix.
++//
++// The matrix operates on raw YUV sample values (after any bit-shifting for
++// P016) and produces RGB values in [0, outScale]. The 4th column encodes
++// all additive offsets including UV centering.
++//
++// bitDepth: 8 for NV12, 10 or 12 for P016.
++// outScale: 255.0 for NV12 (uint8 output), 65535.0 for P016 (uint16 output).
++void compute_color_conversion_matrix(
++    AVColorSpace colorspace,
++    AVColorRange color_range,
++    int bit_depth,
++    float out_scale,
++    float out_matrix[3][4]);
++
++void maybe_update_color_matrix(
++    CachedColorMatrix& cached_color_matrix,
++    AVColorSpace colorspace,
++    AVColorRange color_range,
++    int bit_depth,
++    float out_scale);
++
++
++} // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/VaapiDeviceInterface.cpp b/src/torchcodec/_core/VaapiDeviceInterface.cpp
+new file mode 100644
+index 0000000..b637344
+--- /dev/null
++++ b/src/torchcodec/_core/VaapiDeviceInterface.cpp
+@@ -0,0 +1,142 @@
++// Copyright (c) Meta Platforms, Inc. and affiliates.
++// All rights reserved.
++// Licensed under the BSD-style license in the root LICENSE file.
++#include "VaapiDeviceInterface.h"
++
++#include <cstdlib>
++
++extern "C" {
++#include <libavutil/hwcontext.h>
++}
++
++namespace facebook::torchcodec {
++namespace {
++
++// Never throw a C++ exception through FFmpeg's C callback. Returning NONE
++// makes unsupported profiles fail rather than silently decoding on the CPU.
++AVPixelFormat select_vaapi_format(AVCodecContext*, const AVPixelFormat* formats) {
++  AVPixelFormat ret = AV_PIX_FMT_NONE;
++  for (const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format) {
++    if (*format == AV_PIX_FMT_VAAPI) {
++      ret = *format;
++      break;
++    }
++  }
++  return ret;
++}
++
++static bool g_vaapi_cpu = register_device_interface(
++    DeviceInterfaceKey(kStableCPU, "vaapi"),
++    [](const StableDevice& device) { return new VaapiDeviceInterface(device); });
++static bool g_vaapi_cuda = register_device_interface(
++    DeviceInterfaceKey(kStableCUDA, "vaapi"),
++    [](const StableDevice& device) { return new VaapiDeviceInterface(device); });
++
++} // namespace
++
++VaapiDeviceInterface::VaapiDeviceInterface(const StableDevice& device) : DeviceInterface(device) {
++  STD_TORCH_CHECK(g_vaapi_cpu && g_vaapi_cuda, "VAAPI interfaces were not registered");
++  // Require an explicit render node: PyTorch ordinals do not identify DRM
++  // render nodes, especially with multiple GPUs or HIP_VISIBLE_DEVICES.
++  const char* node = std::getenv("TORCHCODEC_VAAPI_DEVICE");
++  STD_TORCH_CHECK(node && *node, "Set TORCHCODEC_VAAPI_DEVICE to a DRM render node, e.g. /dev/dri/renderD128");
++  render_node_ = node;
++  AVBufferRef* context = nullptr;
++  int error = av_hwdevice_ctx_create(&context, AV_HWDEVICE_TYPE_VAAPI, render_node_.c_str(), nullptr, 0);
++  hardware_device_context_.reset(context);
++  STD_TORCH_CHECK(error >= 0, "Cannot initialize VAAPI on ", render_node_, ": ",
++                  get_ffmpeg_error_string_from_error_code(error));
++}
++
++void VaapiDeviceInterface::register_hardware_device_with_codec(AVCodecContext* context) {
++  STD_TORCH_CHECK(context && context->codec, "Missing VAAPI codec context");
++  STD_TORCH_CHECK(context->codec_type == AVMEDIA_TYPE_VIDEO && av_codec_is_decoder(context->codec),
++                  "The experimental VAAPI backend supports video decoding only");
++  bool supported = false;
++  for (int i = 0; const AVCodecHWConfig* config = avcodec_get_hw_config(context->codec, i); ++i) {
++    if (config->device_type == AV_HWDEVICE_TYPE_VAAPI && config->pix_fmt == AV_PIX_FMT_VAAPI &&
++        (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
++      supported = true;
++      break;
++    }
++  }
++  STD_TORCH_CHECK(supported, "This decoder does not support VAAPI: ", context->codec->name);
++  AVBufferRef* reference = av_buffer_ref(hardware_device_context_.get());
++  STD_TORCH_CHECK(reference, "Cannot reference VAAPI device context");
++  av_buffer_unref(&context->hw_device_ctx);
++  context->hw_device_ctx = reference;
++  context->get_format = select_vaapi_format;
++}
++
++void VaapiDeviceInterface::initialize(const SharedAVCodecContext& context) {
++  codec_context_ = context;
++  cpu_interface_.initialize(context);
++}
++
++void VaapiDeviceInterface::initialize_video_decoding(
++    const CodecParameters& parameters, const VideoStreamOptions& options) {
++  cpu_interface_.initialize_video_decoding(parameters, options);
++}
++
++void VaapiDeviceInterface::initialize_color_conversion(
++    const VideoStreamOptions& options,
++    const std::vector<std::unique_ptr<Transform>>& transforms,
++    const std::optional<FrameDims>& resized_output_dims) {
++  cpu_interface_.initialize_color_conversion(options, transforms, resized_output_dims);
++}
++
++void VaapiDeviceInterface::convert_av_frame_to_frame_output(
++    const AVFrame& frame,
++    FrameOutput& output,
++    std::optional<torch::stable::Tensor> pre_allocated_output_tensor) {
++  STD_TORCH_CHECK(frame.format == AV_PIX_FMT_VAAPI, "VAAPI backend received a non-hardware frame");
++  UniqueAVFrame host_frame(av_frame_alloc());
++  STD_TORCH_CHECK(host_frame, "Cannot allocate VAAPI transfer frame");
++  int error = av_hwframe_transfer_data(host_frame.get(), &frame, 0);
++  STD_TORCH_CHECK(error >= 0, "VAAPI frame download failed: ", get_ffmpeg_error_string_from_error_code(error));
++  error = av_frame_copy_props(host_frame.get(), &frame);
++  STD_TORCH_CHECK(error >= 0, "Cannot copy VAAPI frame properties: ", get_ffmpeg_error_string_from_error_code(error));
++  // swscale uses different chroma upsampling for NV12 and planar YUV420P.
++  // Normalize the layout losslessly before reusing CPU color conversion so
++  // hardware and software decoding have the same RGB output semantics.
++  if (host_frame->format == AV_PIX_FMT_NV12) {
++    UniqueAVFrame planar_frame(av_frame_alloc());
++    STD_TORCH_CHECK(planar_frame, "Cannot allocate planar transfer frame");
++    planar_frame->format = AV_PIX_FMT_YUV420P;
++    planar_frame->width = host_frame->width;
++    planar_frame->height = host_frame->height;
++    error = av_frame_get_buffer(planar_frame.get(), 32);
++    STD_TORCH_CHECK(error >= 0, "Cannot allocate planar transfer buffer: ",
++                    get_ffmpeg_error_string_from_error_code(error));
++    planar_conversion_context_.reset(sws_getCachedContext(
++        planar_conversion_context_.release(), host_frame->width, host_frame->height, AV_PIX_FMT_NV12,
++        host_frame->width, host_frame->height, AV_PIX_FMT_YUV420P, SWS_POINT, nullptr, nullptr, nullptr));
++    STD_TORCH_CHECK(planar_conversion_context_, "Cannot create planar layout converter");
++    int rows = sws_scale(planar_conversion_context_.get(), host_frame->data, host_frame->linesize,
++                         0, host_frame->height, planar_frame->data, planar_frame->linesize);
++    STD_TORCH_CHECK(rows == host_frame->height, "Incomplete planar layout conversion");
++    error = av_frame_copy_props(planar_frame.get(), host_frame.get());
++    STD_TORCH_CHECK(error >= 0, "Cannot copy planar frame properties: ",
++                    get_ffmpeg_error_string_from_error_code(error));
++    host_frame = std::move(planar_frame);
++  }
++  if (device_.type() == kStableCPU) {
++    cpu_interface_.convert_av_frame_to_frame_output(*host_frame, output, pre_allocated_output_tensor);
++  } else {
++    FrameOutput host_output;
++    cpu_interface_.convert_av_frame_to_frame_output(*host_frame, host_output, std::nullopt);
++    if (pre_allocated_output_tensor.has_value()) {
++      torch::stable::copy_(pre_allocated_output_tensor.value(), host_output.data);
++      output.data = pre_allocated_output_tensor.value();
++    } else {
++      output.data = torch::stable::to(host_output.data, device_);
++    }
++  }
++}
++
++std::string VaapiDeviceInterface::get_details() {
++  std::string ret = "VAAPI hardware decode on " + render_node_ + "; host-staged CPU color conversion";
++  return ret;
++}
++
++} // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/VaapiDeviceInterface.h b/src/torchcodec/_core/VaapiDeviceInterface.h
+new file mode 100644
+index 0000000..7b49623
+--- /dev/null
++++ b/src/torchcodec/_core/VaapiDeviceInterface.h
+@@ -0,0 +1,36 @@
++// Copyright (c) Meta Platforms, Inc. and affiliates.
++// All rights reserved.
++// Licensed under the BSD-style license in the root LICENSE file.
++#pragma once
++
++#include "CpuDeviceInterface.h"
++
++namespace facebook::torchcodec {
++
++// Experimental hardware decoding with host-staged color conversion.
++// Explicitly selected through device_variant="vaapi" in the core API.
++class VaapiDeviceInterface : public DeviceInterface {
++ public:
++  explicit VaapiDeviceInterface(const StableDevice& device);
++  void initialize(const SharedAVCodecContext& codec_context) override;
++  using DeviceInterface::initialize_video_decoding;
++  void initialize_video_decoding(const CodecParameters& parameters, const VideoStreamOptions& options) override;
++  void initialize_color_conversion(
++      const VideoStreamOptions& options,
++      const std::vector<std::unique_ptr<Transform>>& transforms,
++      const std::optional<FrameDims>& resized_output_dims) override;
++  void register_hardware_device_with_codec(AVCodecContext* context) override;
++  void convert_av_frame_to_frame_output(
++      const AVFrame& frame,
++      FrameOutput& output,
++      std::optional<torch::stable::Tensor> pre_allocated_output_tensor) override;
++  std::string get_details() override;
++
++ private:
++  UniqueAVBufferRef hardware_device_context_;
++  UniqueSwsContext planar_conversion_context_;
++  CpuDeviceInterface cpu_interface_{StableDevice(kStableCPU)};
++  std::string render_node_;
++};
++
++} // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+new file mode 100644
+index 0000000..2cc5866
+--- /dev/null
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+@@ -0,0 +1,346 @@
++// Copyright (c) Meta Platforms, Inc. and affiliates.
++// All rights reserved.
++// Licensed under the BSD-style license in the root LICENSE file.
++// Expose the platform-neutral C stream accessor used by CUDA and ROCm PyTorch.
++#define USE_CUDA 1
++#include "VaapiHipDeviceInterface.h"
++#include "color_conversion.h"
++
++extern "C" {
++#include <libavutil/hwcontext_vaapi.h>
++#include <va/va_drmcommon.h>
++}
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <climits>
++#include <libdrm/drm_fourcc.h>
++#include <cstdlib>
++#include <filesystem>
++#include <map>
++#include <new>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <unistd.h>
++
++namespace facebook::torchcodec {
++namespace {
++
++void check_hip(hipError_t error) {
++  STD_TORCH_CHECK(error == hipSuccess, "VAAPI/HIP: ", hipGetErrorString(error));
++}
++
++// Ask the linked swscale for its sparse cubic coefficients once per dimension.
++// Eight independent basis channels encode neighboring source samples without
++// clipping negative lobes: 32768 is the baseline, 16384 the impulse amplitude.
++// No decoded pixels pass through this CPU setup; all per-frame resampling is HIP.
++std::vector<ChromaFilter> make_chroma_filters(int source, int destination, bool horizontal) {
++  constexpr int channels = 16;
++  constexpr int baseline = 32768;
++  constexpr int amplitude = 16384;
++  int input_width = horizontal ? source : channels;
++  int input_height = horizontal ? channels : source;
++  int output_width = horizontal ? destination : channels;
++  int output_height = horizontal ? channels : destination;
++  // SIMD swscale routines require padded rows and trailing allocation padding.
++  int input_stride = ((input_width + 31) / 32 + 1) * 32;
++  int output_stride = ((output_width + 31) / 32 + 1) * 32;
++  std::vector<uint16_t> input(size_t(input_stride) * input_height + 32, baseline);
++  std::vector<uint16_t> output(size_t(output_stride) * output_height + 32);
++  for (int i = 0; i < source; ++i) {
++    size_t index = horizontal ? size_t(i % 8) * input_stride + i : size_t(i) * input_stride + i % 8;
++    input[index] += amplitude;
++  }
++  UniqueSwsContext context(sws_getContext(input_width, input_height, AV_PIX_FMT_GRAY16,
++      output_width, output_height, AV_PIX_FMT_GRAY16, SWS_BICUBIC, nullptr, nullptr, nullptr));
++  STD_TORCH_CHECK(context, "Cannot initialize cubic chroma coefficients");
++  const uint8_t* inputs[4]{reinterpret_cast<const uint8_t*>(input.data())};
++  uint8_t* outputs[4]{reinterpret_cast<uint8_t*>(output.data())};
++  int input_strides[4]{input_stride * 2};
++  int output_strides[4]{output_stride * 2};
++  int lines = sws_scale(context.get(), inputs, input_strides, 0, input_height, outputs, output_strides);
++  STD_TORCH_CHECK(lines == output_height, "Cannot compute cubic chroma coefficients");
++  std::vector<ChromaFilter> ret_arr(destination);
++  int64_t increment = ((int64_t(source) << 16) + destination / 2) / destination;
++  for (int i = 0; i < destination; ++i) {
++    double position = double((int64_t(2) * i + 1) * increment - 65536) / 131072.0;
++    int first = int(std::floor(position)) - 2;
++    int previous = -1;
++    float sum = 0.0f;
++    for (int j = 0; j < 5; ++j) {
++      int index = std::clamp(first + j, 0, source - 1);
++      ret_arr[i].indices[j] = index;
++      if (index != previous) {
++        size_t offset = horizontal ? size_t(index % 8) * output_stride + i : size_t(i) * output_stride + index % 8;
++        ret_arr[i].weights[j] = float(int(output[offset]) - baseline) / amplitude;
++      }
++      sum += ret_arr[i].weights[j];
++      previous = index;
++    }
++    STD_TORCH_CHECK(std::abs(sum - 1.0f) < 0.001f, "Unsupported swscale cubic chroma coefficients");
++  }
++  return ret_arr;
++}
++
++struct ChromaFilters {
++  ChromaFilter* vertical = nullptr;
++  ChromaFilter* horizontal = nullptr;
++  int width = 0;
++  int height = 0;
++  void clear() {
++    if (vertical) {
++      (void)hipFree(vertical);
++      vertical = nullptr;
++    }
++    if (horizontal) {
++      (void)hipFree(horizontal);
++      horizontal = nullptr;
++    }
++    width = height = 0;
++  }
++  void initialize(int new_width, int new_height) {
++    if (width != new_width || height != new_height) {
++      clear();
++      auto vf = make_chroma_filters((new_height + 1) / 2, new_height, false);
++      check_hip(hipMalloc(reinterpret_cast<void**>(&vertical), vf.size() * sizeof(ChromaFilter)));
++      check_hip(hipMemcpy(vertical, vf.data(), vf.size() * sizeof(ChromaFilter), hipMemcpyHostToDevice));
++      if (new_width % 2) {
++        auto hf = make_chroma_filters((new_width + 1) / 2, new_width, true);
++        check_hip(hipMalloc(reinterpret_cast<void**>(&horizontal), hf.size() * sizeof(ChromaFilter)));
++        check_hip(hipMemcpy(horizontal, hf.data(), hf.size() * sizeof(ChromaFilter), hipMemcpyHostToDevice));
++      }
++      width = new_width;
++      height = new_height;
++    }
++  }
++};
++
++// The pointer-valued modifier attribute must live as long as the frame pool.
++struct LinearAttributes {
++  uint64_t linear = 0;
++  VADRMFormatModifierList modifiers{1, &linear};
++  VASurfaceAttrib attribute{};
++  LinearAttributes() {
++    attribute.type = VASurfaceAttribDRMFormatModifiers;
++    attribute.flags = VA_SURFACE_ATTRIB_SETTABLE;
++    attribute.value.type = VAGenericValueTypePointer;
++    attribute.value.value.p = &modifiers;
++  }
++};
++
++AVPixelFormat select_linear_format(AVCodecContext* codec, const AVPixelFormat* formats) {
++  AVPixelFormat ret = AV_PIX_FMT_NONE;
++  for (; *formats != AV_PIX_FMT_NONE; ++formats) {
++    if (*formats != AV_PIX_FMT_VAAPI) {
++      continue;
++    }
++    AVBufferRef* frames = nullptr;
++    int error = avcodec_get_hw_frames_parameters(codec, codec->hw_device_ctx, AV_PIX_FMT_VAAPI, &frames);
++    if (error < 0) {
++      break;
++    }
++    auto* context = reinterpret_cast<AVHWFramesContext*>(frames->data);
++    auto* attributes = new (std::nothrow) LinearAttributes;
++    if (!attributes) {
++      av_buffer_unref(&frames);
++      break;
++    }
++    context->user_opaque = attributes;
++    context->free = [](AVHWFramesContext* pool) { delete static_cast<LinearAttributes*>(pool->user_opaque); };
++    auto* vaapi = static_cast<AVVAAPIFramesContext*>(context->hwctx);
++    vaapi->attributes = &attributes->attribute;
++    vaapi->nb_attributes = 1;
++    error = av_hwframe_ctx_init(frames);
++    if (error >= 0) {
++      av_buffer_unref(&codec->hw_frames_ctx);
++      codec->hw_frames_ctx = frames;
++      ret = AV_PIX_FMT_VAAPI;
++    } else {
++      av_buffer_unref(&frames);
++    }
++    break;
++  }
++  return ret;
++}
++
++struct ImportedObject {
++  hipExternalMemory_t memory = nullptr;
++  void* pointer = nullptr;
++  ~ImportedObject() {
++    if (pointer) {
++      (void)hipFree(pointer);
++    }
++    if (memory) {
++      (void)hipDestroyExternalMemory(memory);
++    }
++  }
++};
++
++struct Surface {
++  VADRMPRIMESurfaceDescriptor descriptor{};
++  std::array<ImportedObject, 4> objects;
++  UniqueAVBufferRef pool;
++  bool exported = false;
++  ~Surface() {
++    if (exported) {
++      for (unsigned i = 0; i < descriptor.num_objects && i < 4; ++i) {
++        close(descriptor.objects[i].fd);
++      }
++    }
++  }
++};
++
++static bool g_vaapi_hip = register_device_interface(
++    DeviceInterfaceKey(kStableCUDA, "vaapi_hip"),
++    [](const StableDevice& device) { return new VaapiHipDeviceInterface(device); });
++
++} // namespace
++
++struct VaapiHipDeviceInterface::Impl {
++  int device_index = 0;
++  std::map<std::pair<const void*, VASurfaceID>, std::unique_ptr<Surface>> surfaces;
++  CachedColorMatrix matrix;
++  ChromaFilters chroma;
++};
++
++VaapiHipDeviceInterface::VaapiHipDeviceInterface(const StableDevice& device)
++    : VaapiDeviceInterface(device), impl_(std::make_unique<Impl>()) {
++  STD_TORCH_CHECK(g_vaapi_hip && device.type() == kStableCUDA, "vaapi_hip requires a ROCm GPU output device");
++  check_hip(hipGetDevice(&impl_->device_index));
++  if (device.index() >= 0) {
++    impl_->device_index = device.index();
++  }
++  char hip_pci[64]{};
++  check_hip(hipDeviceGetPCIBusId(hip_pci, sizeof(hip_pci), impl_->device_index));
++  const char* node = std::getenv("TORCHCODEC_VAAPI_DEVICE");
++  struct stat info{};
++  STD_TORCH_CHECK(node && stat(node, &info) == 0 && S_ISCHR(info.st_mode), "Invalid DRM render node");
++  std::filesystem::path sysfs = std::filesystem::path("/sys/dev/char") /
++      (std::to_string(major(info.st_rdev)) + ":" + std::to_string(minor(info.st_rdev))) / "device";
++  std::string drm_pci = std::filesystem::canonical(sysfs).filename().string();
++  STD_TORCH_CHECK(drm_pci == hip_pci, "vaapi_hip requires the same physical GPU: DRM ", drm_pci,
++                  " versus HIP ", hip_pci);
++}
++
++VaapiHipDeviceInterface::~VaapiHipDeviceInterface() {
++  // Clear imported memory while its HIP device is current; kernels finish before return.
++  StableDeviceGuard guard(impl_->device_index);
++  impl_->surfaces.clear();
++  impl_->chroma.clear();
++}
++
++void VaapiHipDeviceInterface::register_hardware_device_with_codec(AVCodecContext* context) {
++  VaapiDeviceInterface::register_hardware_device_with_codec(context);
++  context->get_format = select_linear_format;
++}
++
++void VaapiHipDeviceInterface::initialize_color_conversion(
++    const VideoStreamOptions& options,
++    const std::vector<std::unique_ptr<Transform>>& transforms,
++    const std::optional<FrameDims>& resized_output_dims) {
++  STD_TORCH_CHECK(options.output_dtype == OutputDtype::UINT8,
++                  "vaapi_hip currently supports uint8 output only; use vaapi for other dtypes");
++  STD_TORCH_CHECK(transforms.empty() && !resized_output_dims.has_value(),
++                  "vaapi_hip currently requires untransformed frames; use vaapi for transforms");
++}
++
++void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
++    const AVFrame& frame, FrameOutput& output,
++    std::optional<torch::stable::Tensor> pre_allocated_output_tensor) {
++  STD_TORCH_CHECK(frame.format == AV_PIX_FMT_VAAPI && frame.hw_frames_ctx,
++                  "vaapi_hip requires a hardware VAAPI frame");
++  auto* pool = reinterpret_cast<AVHWFramesContext*>(frame.hw_frames_ctx->data);
++  STD_TORCH_CHECK(pool->sw_format == AV_PIX_FMT_NV12, "vaapi_hip currently supports NV12 video only");
++  STD_TORCH_CHECK(frame.width > 0 && frame.width <= INT_MAX / 3 && frame.height > 0,
++                  "Invalid VAAPI frame dimensions");
++  STD_TORCH_CHECK(frame.crop_left == 0 && frame.crop_top == 0,
++                  "vaapi_hip does not yet support left/top decoder cropping");
++  StableDeviceGuard guard(impl_->device_index);
++  auto* vaapi = static_cast<AVVAAPIDeviceContext*>(pool->device_ctx->hwctx);
++  VASurfaceID id = static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(frame.data[3]));
++  VAStatus status = vaSyncSurface(vaapi->display, id);
++  STD_TORCH_CHECK(status == VA_STATUS_SUCCESS, "VAAPI sync failed: ", vaErrorStr(status));
++  auto key = std::make_pair(static_cast<const void*>(pool), id);
++  auto entry = impl_->surfaces.find(key);
++  if (entry == impl_->surfaces.end()) {
++    // Resolution changes can create new pools. Keep the import cache bounded.
++    if (impl_->surfaces.size() >= 128) {
++      impl_->surfaces.clear();
++    }
++    auto surface = std::make_unique<Surface>();
++    surface->pool.reset(av_buffer_ref(frame.hw_frames_ctx));
++    STD_TORCH_CHECK(surface->pool, "Cannot retain VAAPI frame pool");
++    status = vaExportSurfaceHandle(vaapi->display, id, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
++        VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &surface->descriptor);
++    STD_TORCH_CHECK(status == VA_STATUS_SUCCESS, "VAAPI export failed: ", vaErrorStr(status));
++    surface->exported = true;
++    const auto& desc = surface->descriptor;
++    STD_TORCH_CHECK(desc.num_objects > 0 && desc.num_objects <= 4 && desc.num_layers == 2 &&
++                    desc.fourcc == VA_FOURCC_NV12 && desc.width >= unsigned(frame.width) &&
++                    desc.height >= unsigned(frame.height), "Unsupported VAAPI NV12 export descriptor");
++    for (unsigned i = 0; i < desc.num_objects; ++i) {
++      STD_TORCH_CHECK(desc.objects[i].drm_format_modifier == 0, "vaapi_hip requires linear surfaces");
++      hipExternalMemoryHandleDesc handle{};
++      handle.type = hipExternalMemoryHandleTypeOpaqueFd;
++      handle.handle.fd = desc.objects[i].fd;
++      handle.size = desc.objects[i].size;
++      check_hip(hipImportExternalMemory(&surface->objects[i].memory, &handle));
++      hipExternalMemoryBufferDesc buffer{};
++      buffer.size = handle.size;
++      check_hip(hipExternalMemoryGetMappedBuffer(&surface->objects[i].pointer, surface->objects[i].memory, &buffer));
++    }
++    entry = impl_->surfaces.emplace(key, std::move(surface)).first;
++  }
++  Surface& surface = *entry->second;
++  std::array<const uint8_t*, 2> planes{};
++  std::array<int, 2> pitches{};
++  for (unsigned plane = 0; plane < 2; ++plane) {
++    const auto& layer = surface.descriptor.layers[plane];
++    STD_TORCH_CHECK(layer.num_planes == 1 && layer.object_index[0] < surface.descriptor.num_objects,
++                    "Unsupported VAAPI plane layout");
++    STD_TORCH_CHECK(layer.drm_format == (plane == 0 ? DRM_FORMAT_R8 : DRM_FORMAT_GR88),
++                    "Unexpected VAAPI plane format");
++    unsigned index = layer.object_index[0];
++    uint64_t width = plane == 0 ? frame.width : ((uint64_t(frame.width) + 1) / 2) * 2;
++    uint64_t height = plane == 0 ? frame.height : (uint64_t(frame.height) + 1) / 2;
++    uint64_t end = uint64_t(layer.offset[0]) + (height - 1) * layer.pitch[0] + width;
++    STD_TORCH_CHECK(width <= layer.pitch[0] && layer.pitch[0] <= INT_MAX &&
++                    end <= surface.descriptor.objects[index].size,
++                    "VAAPI plane exceeds imported allocation");
++    planes[plane] = static_cast<const uint8_t*>(surface.objects[index].pointer) + layer.offset[0];
++    pitches[plane] = layer.pitch[0];
++  }
++  output.data = pre_allocated_output_tensor.has_value() ? pre_allocated_output_tensor.value() :
++      allocate_empty_hwc_tensor(FrameDims(frame.height, frame.width), device_, OutputDtype::UINT8);
++  auto sizes = output.data.sizes();
++  STD_TORCH_CHECK(sizes.size() == 3 && sizes[0] == frame.height && sizes[1] == frame.width && sizes[2] == 3 &&
++                  output.data.is_contiguous() && output.data.scalar_type() == kStableUInt8 &&
++                  output.data.device().type() == kStableCUDA &&
++                  output.data.device().index() == impl_->device_index,
++                  "vaapi_hip requires a contiguous HWC uint8 output tensor");
++  maybe_update_color_matrix(impl_->matrix, frame.colorspace, frame.color_range, 8, 255.0f);
++  void* native_stream = nullptr;
++  TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
++  auto stream = static_cast<hipStream_t>(native_stream);
++  auto* rgb = static_cast<uint8_t*>(output.data.mutable_data_ptr());
++  if (frame.height % 2) {
++    impl_->chroma.initialize(frame.width, frame.height);
++    launch_odd_height_nv12_to_rgb_kernel(planes[0], planes[1], rgb,
++        frame.width, frame.height, pitches[0], pitches[1], impl_->chroma.vertical,
++        impl_->chroma.horizontal, impl_->matrix.matrix, stream);
++  } else {
++    launch_nv12_to_rgb_kernel(planes[0], planes[1], rgb, frame.width, frame.height,
++        pitches[0], pitches[1], frame.width * 3, impl_->matrix.matrix, stream);
++  }
++  check_hip(hipGetLastError());
++  // Keep the borrowed decoder surface alive until all reads finish. The tensor
++  // remains on PyTorch's current stream, so non-default stream consumers are ordered.
++  check_hip(hipStreamSynchronize(stream));
++}
++
++std::string VaapiHipDeviceInterface::get_details() {
++  std::string ret = "VAAPI linear surfaces -> HIP RGB uint8; no host pixel staging";
++  return ret;
++}
++
++} // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.h b/src/torchcodec/_core/VaapiHipDeviceInterface.h
+new file mode 100644
+index 0000000..4f52425
+--- /dev/null
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.h
+@@ -0,0 +1,29 @@
++// Copyright (c) Meta Platforms, Inc. and affiliates.
++// All rights reserved.
++// Licensed under the BSD-style license in the root LICENSE file.
++#pragma once
++#include "VaapiDeviceInterface.h"
++
++namespace facebook::torchcodec {
++
++// Explicit GPU-only variant. NV12 surfaces are consumed directly by HIP.
++class VaapiHipDeviceInterface final : public VaapiDeviceInterface {
++ public:
++  explicit VaapiHipDeviceInterface(const StableDevice& device);
++  ~VaapiHipDeviceInterface() override;
++  void register_hardware_device_with_codec(AVCodecContext* context) override;
++  void initialize_color_conversion(
++      const VideoStreamOptions& options,
++      const std::vector<std::unique_ptr<Transform>>& transforms,
++      const std::optional<FrameDims>& resized_output_dims) override;
++  void convert_av_frame_to_frame_output(
++      const AVFrame& frame, FrameOutput& output,
++      std::optional<torch::stable::Tensor> pre_allocated_output_tensor) override;
++  std::string get_details() override;
++
++ private:
++  struct Impl;
++  std::unique_ptr<Impl> impl_;
++};
++
++} // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/color_conversion.cpp b/src/torchcodec/_core/color_conversion.cpp
+index c9e11db..df21ce0 100644
+--- a/src/torchcodec/_core/color_conversion.cpp
++++ b/src/torchcodec/_core/color_conversion.cpp
+@@ -11,140 +11,6 @@
+ 
+ namespace facebook::torchcodec {
+ 
+-/* clang-format off */
+-// Note: [YUV -> RGB Color Conversion]
+-//
+-// The color conversion matrix is derived from the color space's luma
+-// coefficients (kr, kg, kb) and the color range (full or limited).
+-//
+-// The forward (RGB -> YUV) transform is:
+-//   Y = kr*R + kg*G + kb*B
+-//   U = (B - Y) / (2*(1-kb))
+-//   V = (R - Y) / (2*(1-kr))
+-//
+-// Inverting gives the YUV -> RGB matrix. The 4th column of each row encodes
+-// all additive offsets (UV centering and, for limited range, the Y pedestal)
+-// so that the kernel can apply the matrix directly to raw sample values
+-// without any pre-processing.
+-//
+-// For full range:
+-//   Input Y in [0, maxVal], U/V in [0, maxVal] centered at maxVal/2+1.
+-//   Output RGB in [0, outScale].
+-//
+-// For limited (studio) range:
+-//   Y in [16*s, 235*s], U/V in [16*s, 240*s] where s = 2^(bitDepth-8).
+-//   Mapped to output RGB in [0, outScale].
+-//
+-// The same formula works for both NV12 (bitDepth=8, outScale=255) and P016
+-// (bitDepth=10 or 12, outScale=65535).
+-/* clang-format on */
+-
+-LumaCoefficients get_luma_coefficients(AVColorSpace colorspace) {
+-  switch (colorspace) {
+-    case AVCOL_SPC_BT709:
+-      return {0.2126f, 0.7152f, 0.0722f};
+-    case AVCOL_SPC_BT2020_NCL:
+-    case AVCOL_SPC_BT2020_CL:
+-      return {0.2627f, 0.6780f, 0.0593f};
+-    default:
+-      // BT.601: default for unspecified colorspace, matching FFmpeg's
+-      // swscale behavior (sws_getCoefficients(SWS_CS_DEFAULT) returns
+-      // BT.601 coefficients).
+-      return {0.299f, 0.587f, 0.114f};
+-  }
+-}
+-
+-void compute_color_conversion_matrix(
+-    AVColorSpace colorspace,
+-    AVColorRange color_range,
+-    int bit_depth,
+-    float out_scale,
+-    float out_matrix[3][4]) {
+-  auto [kr, kg, kb] = get_luma_coefficients(colorspace);
+-
+-  float v_scale = 2.0f * (1.0f - kr);
+-  float u_scale = 2.0f * (1.0f - kb);
+-  float gu_coeff = -(2.0f * kb * (1.0f - kb)) / kg;
+-  float gv_coeff = -(2.0f * kr * (1.0f - kr)) / kg;
+-
+-  float max_val = static_cast<float>((1 << bit_depth) - 1);
+-
+-  bool is_full_range = (color_range == AVCOL_RANGE_JPEG);
+-
+-  if (is_full_range) {
+-    float y_scale = out_scale / max_val;
+-    float uv_center = static_cast<float>(1 << (bit_depth - 1));
+-
+-    out_matrix[0][0] = y_scale;
+-    out_matrix[0][1] = 0.0f;
+-    out_matrix[0][2] = v_scale * out_scale / max_val;
+-    out_matrix[0][3] = -v_scale * uv_center * out_scale / max_val;
+-
+-    out_matrix[1][0] = y_scale;
+-    out_matrix[1][1] = gu_coeff * out_scale / max_val;
+-    out_matrix[1][2] = gv_coeff * out_scale / max_val;
+-    out_matrix[1][3] = -(gu_coeff + gv_coeff) * uv_center * out_scale / max_val;
+-
+-    out_matrix[2][0] = y_scale;
+-    out_matrix[2][1] = u_scale * out_scale / max_val;
+-    out_matrix[2][2] = 0.0f;
+-    out_matrix[2][3] = -u_scale * uv_center * out_scale / max_val;
+-  } else {
+-    float s = static_cast<float>(1 << (bit_depth - 8));
+-    float y_off = 16.0f * s;
+-    float y_range = 219.0f * s;
+-    float uv_off = 128.0f * s;
+-    float uv_range = 224.0f * s;
+-
+-    float y_coeff = out_scale / y_range;
+-    float uv_coeff_u = out_scale / uv_range;
+-    float uv_coeff_v = out_scale / uv_range;
+-
+-    out_matrix[0][0] = y_coeff;
+-    out_matrix[0][1] = 0.0f;
+-    out_matrix[0][2] = v_scale * uv_coeff_v;
+-    out_matrix[0][3] = -y_coeff * y_off - v_scale * uv_coeff_v * uv_off;
+-
+-    out_matrix[1][0] = y_coeff;
+-    out_matrix[1][1] = gu_coeff * uv_coeff_u;
+-    out_matrix[1][2] = gv_coeff * uv_coeff_v;
+-    out_matrix[1][3] = -y_coeff * y_off - gu_coeff * uv_coeff_u * uv_off -
+-        gv_coeff * uv_coeff_v * uv_off;
+-
+-    out_matrix[2][0] = y_coeff;
+-    out_matrix[2][1] = u_scale * uv_coeff_u;
+-    out_matrix[2][2] = 0.0f;
+-    out_matrix[2][3] = -y_coeff * y_off - u_scale * uv_coeff_u * uv_off;
+-  }
+-}
+-
+-void maybe_update_color_matrix(
+-    CachedColorMatrix& cached_color_matrix,
+-    AVColorSpace colorspace,
+-    AVColorRange color_range,
+-    int bit_depth,
+-    float out_scale) {
+-  if (cached_color_matrix.valid &&
+-      cached_color_matrix.colorspace == colorspace &&
+-      cached_color_matrix.color_range == color_range &&
+-      cached_color_matrix.bit_depth == bit_depth &&
+-      cached_color_matrix.out_scale == out_scale) {
+-    return;
+-  }
+-
+-  compute_color_conversion_matrix(
+-      colorspace,
+-      color_range,
+-      bit_depth,
+-      out_scale,
+-      cached_color_matrix.matrix);
+-  cached_color_matrix.colorspace = colorspace;
+-  cached_color_matrix.color_range = color_range;
+-  cached_color_matrix.bit_depth = bit_depth;
+-  cached_color_matrix.out_scale = out_scale;
+-  cached_color_matrix.valid = true;
+-}
+-
+ void compute_rgb_to_yuv_matrix(
+     AVColorSpace colorspace,
+     AVColorRange color_range,
+diff --git a/src/torchcodec/_core/color_conversion.cu b/src/torchcodec/_core/color_conversion.cu
+index 4847dca..338e24f 100644
+--- a/src/torchcodec/_core/color_conversion.cu
++++ b/src/torchcodec/_core/color_conversion.cu
+@@ -71,12 +71,26 @@ __global__ void yuv_to_rgb_kernel(
+     int rgb_pitch_elements,
+     int bit_shift,
+     const ColorMatrix cm) {
+-  // The kernel operates on 2x2 blocks, so it's called H / 2 * W / 2 times.
++  // The kernel operates on 2x2 blocks, including partial edge blocks.
+   // We have to multiply back by 2 to retrieve the output pixel coordinates x
+   // and y.
+   int x = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+   int y = (blockIdx.y * blockDim.y + threadIdx.y) * 2;
+-  if (x + 1 >= width || y + 1 >= height) {
++  if (x >= width || y >= height) {
++    return;
++  }
++  // Handle edges and odd RGB row strides without out-of-bounds or unaligned vectors.
++  if (x + 1 == width || y + 1 == height || rgb_pitch_elements % 2 != 0) {
++    int uv_idx = (y / 2) * uv_pitch_elements + x;
++    for (int dy = 0; dy < 2 && y + dy < height; ++dy) {
++      for (int dx = 0; dx < 2 && x + dx < width; ++dx) {
++        write_rgb_pixel<T>(
++            static_cast<float>(y_plane[(y + dy) * y_pitch_elements + x + dx] >> bit_shift),
++            static_cast<float>(uv_plane[uv_idx] >> bit_shift),
++            static_cast<float>(uv_plane[uv_idx + 1] >> bit_shift), cm,
++            rgb_output + (y + dy) * rgb_pitch_elements + (x + dx) * 3);
++      }
++    }
+     return;
+   }
+ 
+@@ -113,6 +127,84 @@ __global__ void yuv_to_rgb_kernel(
+   }
+ }
+ 
++#ifdef TORCHCODEC_USE_HIP
++// FFmpeg's unscaled planar YUV420P -> RGB shortcut requires even heights.
++// Odd heights use a cubic chroma scaler; odd widths additionally require full
++// horizontal chroma resolution. Keep this path separate from the 2x2 shortcut.
++__global__ void odd_height_nv12_to_rgb_kernel(
++    const uint8_t* y_plane, const uint8_t* uv_plane, uint8_t* rgb_output,
++    int width, int height, int y_pitch, int uv_pitch,
++    const ChromaFilter* vertical, const ChromaFilter* horizontal, ColorMatrix cm) {
++  int x = blockIdx.x * blockDim.x + threadIdx.x;
++  int y = blockIdx.y * blockDim.y + threadIdx.y;
++  if (x >= width || y >= height) {
++    return;
++  }
++  ChromaFilter vf = vertical[y];
++  float u = 0.0f, v = 0.0f;
++  for (int j = 0; j < 5; ++j) {
++    if (vf.weights[j] == 0.0f) {
++      continue;
++    }
++    const uint8_t* row = uv_plane + vf.indices[j] * uv_pitch;
++    float hu = 0.0f, hv = 0.0f;
++    if (horizontal) {
++      ChromaFilter hf = horizontal[x];
++      for (int k = 0; k < 5; ++k) {
++        hu += row[hf.indices[k] * 2] * hf.weights[k];
++        hv += row[hf.indices[k] * 2 + 1] * hf.weights[k];
++      }
++      // swscale's horizontal intermediate has seven fractional bits and
++      // saturates the upper bound of signed int16 storage before vertical filtering.
++      hu = fminf(floorf(hu * 128.0f), 32767.0f) / 128.0f;
++      hv = fminf(floorf(hv * 128.0f), 32767.0f) / 128.0f;
++    } else {
++      hu = row[(x / 2) * 2];
++      hv = row[(x / 2) * 2 + 1];
++    }
++    u += hu * vf.weights[j];
++    v += hv * vf.weights[j];
++  }
++  if (!horizontal) {
++    // Half-width RGB conversion quantizes chroma before its colour lookup.
++    u = fminf(fmaxf(floorf(u + 0.5f), 0.0f), 255.0f);
++    v = fminf(fmaxf(floorf(v + 0.5f), 0.0f), 255.0f);
++    // Reproduce the lookup's integer luma-index offsets. Applying a continuous
++    // colour matrix here introduces up to three levels of error at sharp edges.
++    bool full_range = cm.m[0][0] == 1.0f;
++    float cy = full_range ? 1.0f : 76309.0f / 65536.0f;
++    float base = (full_range ? 384.0f : 326.0f) * cy - (full_range ? 384.0f : 400.0f);
++    uint8_t* out = rgb_output + (y * width + x) * 3;
++    for (int c = 0; c < 3; ++c) {
++      float ui = cm.m[c][1] / cy;
++      float vi = cm.m[c][2] / cy;
++      float shift = floorf(u * ui) - floorf(128.0f * ui) + floorf(v * vi) - floorf(128.0f * vi);
++      float value = (y_plane[y * y_pitch + x] + shift) * cy + base + 0.5f;
++      out[c] = static_cast<uint8_t>(fminf(fmaxf(value, 0.0f), 255.0f));
++    }
++    return;
++  } else {
++    // Full-width RGB conversion retains fractional chroma and rounds RGB.
++    for (int c = 0; c < 3; ++c) {
++      cm.m[c][3] += 0.5f;
++    }
++  }
++  write_rgb_pixel<uint8_t>(y_plane[y * y_pitch + x], u, v, cm, rgb_output + (y * width + x) * 3);
++}
++
++void launch_odd_height_nv12_to_rgb_kernel(
++    const uint8_t* y_plane, const uint8_t* uv_plane, uint8_t* rgb_output,
++    int width, int height, int y_pitch, int uv_pitch,
++    const ChromaFilter* vertical, const ChromaFilter* horizontal,
++    const float color_matrix[3][4], ColorConversionStream stream) {
++  const auto& cm = *reinterpret_cast<const ColorMatrix*>(color_matrix);
++  dim3 block(32, 4);
++  dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
++  odd_height_nv12_to_rgb_kernel<<<grid, block, 0, stream>>>(
++      y_plane, uv_plane, rgb_output, width, height, y_pitch, uv_pitch, vertical, horizontal, cm);
++}
++#endif
++
+ void launch_nv12_to_rgb_kernel(
+     const uint8_t* y_plane,
+     const uint8_t* uv_plane,
+@@ -123,13 +215,13 @@ void launch_nv12_to_rgb_kernel(
+     int uv_pitch,
+     int rgb_pitch,
+     const float color_matrix[3][4],
+-    cudaStream_t stream) {
++    ColorConversionStream stream) {
+   const auto& cm = *reinterpret_cast<const ColorMatrix*>(color_matrix);
+ 
+   dim3 block(32, 2);
+   dim3 grid(
+-      (width / 2 + block.x - 1) / block.x,
+-      (height / 2 + block.y - 1) / block.y);
++      ((width + 1) / 2 + block.x - 1) / block.x,
++      ((height + 1) / 2 + block.y - 1) / block.y);
+ 
+   yuv_to_rgb_kernel<uint8_t, uchar2><<<grid, block, 0, stream>>>(
+       y_plane,
+@@ -155,7 +247,7 @@ void launch_p016_to_rgb16_kernel(
+     int rgb_pitch,
+     int bit_shift,
+     const float color_matrix[3][4],
+-    cudaStream_t stream) {
++    ColorConversionStream stream) {
+   const auto& cm = *reinterpret_cast<const ColorMatrix*>(color_matrix);
+ 
+   int y_pitch_elements = y_pitch / static_cast<int>(sizeof(uint16_t));
+@@ -164,8 +256,8 @@ void launch_p016_to_rgb16_kernel(
+ 
+   dim3 block(32, 2);
+   dim3 grid(
+-      (width / 2 + block.x - 1) / block.x,
+-      (height / 2 + block.y - 1) / block.y);
++      ((width + 1) / 2 + block.x - 1) / block.x,
++      ((height + 1) / 2 + block.y - 1) / block.y);
+ 
+   yuv_to_rgb_kernel<uint16_t, ushort2><<<grid, block, 0, stream>>>(
+       y_plane,
+@@ -223,7 +315,7 @@ void launch_yuv444_to_rgb_kernel(
+     int v_pitch,
+     int rgb_pitch,
+     const float color_matrix[3][4],
+-    cudaStream_t stream) {
++    ColorConversionStream stream) {
+   const auto& cm = *reinterpret_cast<const ColorMatrix*>(color_matrix);
+ 
+   dim3 block(32, 8);
+@@ -257,7 +349,7 @@ void launch_yuv444_to_rgb16_kernel(
+     int rgb_pitch,
+     int bit_shift,
+     const float color_matrix[3][4],
+-    cudaStream_t stream) {
++    ColorConversionStream stream) {
+   const auto& cm = *reinterpret_cast<const ColorMatrix*>(color_matrix);
+ 
+   constexpr int sample_size = static_cast<int>(sizeof(uint16_t));
+@@ -368,13 +460,13 @@ void launch_rgb_to_nv12_kernel(
+     int y_pitch,
+     int uv_pitch,
+     const float color_matrix[3][4],
+-    cudaStream_t stream) {
++    ColorConversionStream stream) {
+   const auto& cm = *reinterpret_cast<const ColorMatrix*>(color_matrix);
+ 
+   dim3 block(32, 2);
+   dim3 grid(
+-      (width / 2 + block.x - 1) / block.x,
+-      (height / 2 + block.y - 1) / block.y);
++      ((width + 1) / 2 + block.x - 1) / block.x,
++      ((height + 1) / 2 + block.y - 1) / block.y);
+ 
+   rgb_to_nv12_kernel<<<grid, block, 0, stream>>>(
+       rgb_input,
+diff --git a/src/torchcodec/_core/color_conversion.h b/src/torchcodec/_core/color_conversion.h
+index 5501965..179244c 100644
+--- a/src/torchcodec/_core/color_conversion.h
++++ b/src/torchcodec/_core/color_conversion.h
+@@ -6,7 +6,12 @@
+ 
+ #pragma once
+ 
++#ifdef TORCHCODEC_USE_HIP
++#include <hip/hip_runtime.h>
++#else
+ #include <cuda_runtime.h>
++#endif
++#include "ColorConversionMatrix.h"
+ #include <cstdint>
+ #include <optional>
+ 
+@@ -14,43 +19,25 @@
+ #include "Frame.h"
+ 
+ namespace facebook::torchcodec {
+-
+-struct LumaCoefficients {
+-  float kr, kg, kb;
+-};
+-
+-LumaCoefficients get_luma_coefficients(AVColorSpace colorspace);
+-
+-struct CachedColorMatrix {
+-  AVColorSpace colorspace = AVCOL_SPC_UNSPECIFIED;
+-  AVColorRange color_range = AVCOL_RANGE_UNSPECIFIED;
+-  int bit_depth = 0;
+-  float out_scale = 0;
+-  float matrix[3][4] = {};
+-  bool valid = false;
++#ifdef TORCHCODEC_USE_HIP
++using ColorConversionStream = hipStream_t;
++#else
++using ColorConversionStream = cudaStream_t;
++#endif
++
++#ifdef TORCHCODEC_USE_HIP
++// Sparse, normalized cubic chroma resampling coefficients, cached per dimension.
++struct ChromaFilter {
++  int indices[5]{};
++  float weights[5]{};
+ };
+ 
+-// Compute the YUV -> RGB color conversion matrix.
+-//
+-// The matrix operates on raw YUV sample values (after any bit-shifting for
+-// P016) and produces RGB values in [0, outScale]. The 4th column encodes
+-// all additive offsets including UV centering.
+-//
+-// bitDepth: 8 for NV12, 10 or 12 for P016.
+-// outScale: 255.0 for NV12 (uint8 output), 65535.0 for P016 (uint16 output).
+-void compute_color_conversion_matrix(
+-    AVColorSpace colorspace,
+-    AVColorRange color_range,
+-    int bit_depth,
+-    float out_scale,
+-    float out_matrix[3][4]);
+-
+-void maybe_update_color_matrix(
+-    CachedColorMatrix& cached_color_matrix,
+-    AVColorSpace colorspace,
+-    AVColorRange color_range,
+-    int bit_depth,
+-    float out_scale);
++void launch_odd_height_nv12_to_rgb_kernel(
++    const uint8_t* y_plane, const uint8_t* uv_plane, uint8_t* rgb_output,
++    int width, int height, int y_pitch, int uv_pitch,
++    const ChromaFilter* vertical, const ChromaFilter* horizontal,
++    const float color_matrix[3][4], ColorConversionStream stream);
++#endif
+ 
+ void launch_nv12_to_rgb_kernel(
+     const uint8_t* y_plane,
+@@ -62,7 +49,7 @@ void launch_nv12_to_rgb_kernel(
+     int uv_pitch,
+     int rgb_pitch,
+     const float color_matrix[3][4],
+-    cudaStream_t stream);
++    ColorConversionStream stream);
+ 
+ // bit_shift: number of unused least-significant bits in each sample, i.e.
+ // AVComponentDescriptor::shift (6 for P010, 4 for P012, 0 for P016).
+@@ -77,7 +64,7 @@ void launch_p016_to_rgb16_kernel(
+     int rgb_pitch,
+     int bit_shift,
+     const float color_matrix[3][4],
+-    cudaStream_t stream);
++    ColorConversionStream stream);
+ 
+ void launch_yuv444_to_rgb_kernel(
+     const uint8_t* y_plane,
+@@ -91,7 +78,7 @@ void launch_yuv444_to_rgb_kernel(
+     int v_pitch,
+     int rgb_pitch,
+     const float color_matrix[3][4],
+-    cudaStream_t stream);
++    ColorConversionStream stream);
+ 
+ void launch_yuv444_to_rgb16_kernel(
+     const uint16_t* y_plane,
+@@ -106,7 +93,7 @@ void launch_yuv444_to_rgb16_kernel(
+     int rgb_pitch,
+     int bit_shift,
+     const float color_matrix[3][4],
+-    cudaStream_t stream);
++    ColorConversionStream stream);
+ 
+ // Convert a YUV frame on GPU to an interleaved RGB tensor. Accepts the NVDEC
+ // surface formats: semi-planar 4:2:0 (NV12, P010, P012, P016) and planar 4:4:4
+@@ -120,7 +107,7 @@ void launch_yuv444_to_rgb16_kernel(
+ torch::stable::Tensor convert_yuv_frame_to_rgb(
+     const AVFrame& av_frame,
+     const StableDevice& device,
+-    cudaStream_t stream,
++    ColorConversionStream stream,
+     std::optional<torch::stable::Tensor> pre_allocated_output_tensor,
+     const FrameDims& output_dims,
+     AVPixelFormat pix_fmt,
+@@ -145,6 +132,6 @@ void launch_rgb_to_nv12_kernel(
+     int y_pitch,
+     int uv_pitch,
+     const float color_matrix[3][4],
+-    cudaStream_t stream);
++    ColorConversionStream stream);
+ 
+ } // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/sources.bzl b/src/torchcodec/_core/sources.bzl
+index 72cc758..461735e 100644
+--- a/src/torchcodec/_core/sources.bzl
++++ b/src/torchcodec/_core/sources.bzl
+@@ -66,6 +66,7 @@ decoder_core_cuda_sources = [
+     "CUDACommon.cpp",
+     "NVCUVIDRuntimeLoader.cpp",
+     "color_conversion.cpp",
++    "ColorConversionMatrix.cpp",
+     "color_conversion.cu",
+ ]
+ 
+diff --git a/src/torchcodec/decoders/_decoder_utils.py b/src/torchcodec/decoders/_decoder_utils.py
+index f50158c..71cd20d 100644
+--- a/src/torchcodec/decoders/_decoder_utils.py
++++ b/src/torchcodec/decoders/_decoder_utils.py
+@@ -29,6 +29,10 @@ def set_cuda_backend(backend: str) -> Generator[None, None, None]:
+     with CUDA devices.
+ 
+     The default is ``"nvdec"``. An ``"ffmpeg"`` backend is also available.
++    Experimental Linux ROCm builds can select ``"vaapi"`` (host staging) or
++    ``"vaapi_hip"`` (direct surface import and GPU colour conversion). Set
++    ``TORCHCODEC_VAAPI_DEVICE`` to the matching DRM render node. The direct
++    backend currently supports untransformed NV12 video with uint8 output.
+ 
+     Only the creation of the decoder needs to be inside the context manager, the
+     decoding methods can be called outside of it. You still need to pass
+@@ -40,7 +44,7 @@ def set_cuda_backend(backend: str) -> Generator[None, None, None]:
+ 
+     Args:
+         backend (str): The CUDA backend to use. Can be ``"nvdec"`` (default) or
+-            ``"ffmpeg"``.
++            ``"ffmpeg"``, ``"vaapi"``, or ``"vaapi_hip"``.
+ 
+     Example:
+         >>> with set_cuda_backend("ffmpeg"):
+@@ -53,9 +57,9 @@ def set_cuda_backend(backend: str) -> Generator[None, None, None]:
+     backend = backend.lower()
+     if backend == "beta":  # For BC
+         backend = "nvdec"
+-    if backend not in ("nvdec", "ffmpeg"):
++    if backend not in ("nvdec", "ffmpeg", "vaapi", "vaapi_hip"):
+         raise ValueError(
+-            f"Invalid CUDA backend ({backend}). Supported values are 'nvdec' and 'ffmpeg'."
++            f"Invalid CUDA backend ({backend}). Supported values are nvdec, ffmpeg, vaapi and vaapi_hip."
+         )
+     # "nvdec" is the public-facing name; internally the variant value is
+     # "default" (meaning "the default CUDA backend").
+diff --git a/test/test_vaapi.py b/test/test_vaapi.py
+new file mode 100644
+index 0000000..c441596
+--- /dev/null
++++ b/test/test_vaapi.py
+@@ -0,0 +1,88 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""Opt-in integration tests: ENABLE_VAAPI=ON and TORCHCODEC_VAAPI_DEVICE required."""
++
++import os
++from pathlib import Path
++
++import pytest
++import torch
++from torchcodec._core.ops import (
++    add_video_stream,
++    create_from_file,
++    get_frame_at_index,
++    get_frames_at_indices,
++    get_next_frame,
++)
++
++pytestmark = pytest.mark.skipif(
++    not os.environ.get("TORCHCODEC_TEST_VAAPI"), reason="Set TORCHCODEC_TEST_VAAPI=1 to test VAAPI hardware"
++)
++VIDEO = Path(__file__).parent / "resources/nasa_13013.mp4"
++
++
++def make_decoder(variant, device="cpu", output_dtype="uint8", path=VIDEO, stream_index=None):
++    ret = create_from_file(str(path))
++    add_video_stream(ret, device=device, device_variant=variant, output_dtype=output_dtype,
++                     num_threads=1, stream_index=stream_index)
++    return ret
++
++
++def assert_output(actual, expected):
++    # Hardware IDCT implementations can differ slightly. Timing must match.
++    tolerance = 2 if expected[0].dtype == torch.uint8 else 2 / 65535
++    torch.testing.assert_close(actual[0].cpu(), expected[0].cpu(), rtol=0, atol=tolerance)
++    for result, reference in zip(actual[1:], expected[1:]):
++        torch.testing.assert_close(result.cpu(), reference.cpu(), rtol=0, atol=1e-9)
++
++
++@pytest.mark.parametrize("device", ["cpu", "cuda:0", "cuda:1"])
++@pytest.mark.parametrize("output_dtype", ["uint8", "float32"])
++@pytest.mark.parametrize("stream_index", [0, 3])
++def test_sequential_seek_and_batch(device, output_dtype, stream_index):
++    if device.startswith("cuda") and torch.cuda.device_count() <= int(device.split(":")[1]):
++        pytest.skip("No PyTorch GPU available")
++    reference = make_decoder("default", output_dtype=output_dtype, stream_index=stream_index)
++    hardware = make_decoder("vaapi", device, output_dtype, stream_index=stream_index)
++    for _ in range(8):
++        assert_output(get_next_frame(hardware), get_next_frame(reference))
++    for index in [20, 0, 180, 4]:
++        result = get_frame_at_index(hardware, frame_index=index)
++        assert result[0].device == torch.device(device)
++        assert_output(result, get_frame_at_index(reference, frame_index=index))
++    # Unsorted/repeated indices exercise seeking and preallocated output slices.
++    indices = [8, 2, 8, 0, 20]
++    assert_output(
++        get_frames_at_indices(hardware, frame_indices=indices),
++        get_frames_at_indices(reference, frame_indices=indices),
++    )
++
++
++def test_missing_render_node(monkeypatch):
++    monkeypatch.delenv("TORCHCODEC_VAAPI_DEVICE", raising=False)
++    with pytest.raises(RuntimeError, match="TORCHCODEC_VAAPI_DEVICE"):
++        make_decoder("vaapi")
++
++
++def test_invalid_render_node(monkeypatch):
++    monkeypatch.setenv("TORCHCODEC_VAAPI_DEVICE", "/dev/dri/torchcodec-does-not-exist")
++    with pytest.raises(RuntimeError, match="Cannot initialize VAAPI"):
++        make_decoder("vaapi")
++
++
++@pytest.mark.parametrize("filename", ["h265_video.mp4", "testsrc2_vp9.webm"])
++@pytest.mark.parametrize("device", ["cpu", "cuda:0", "cuda:1"])
++def test_other_codecs(filename, device):
++    if device.startswith("cuda") and torch.cuda.device_count() <= int(device.split(":")[1]):
++        pytest.skip("Requested PyTorch GPU unavailable")
++    path = VIDEO.parent / filename
++    reference = make_decoder("default", path=path)
++    hardware = make_decoder("vaapi", device, path=path)
++    for _ in range(8):
++        assert_output(get_next_frame(hardware), get_next_frame(reference))
++    indices = [0, 3, 0, 7]
++    assert_output(
++        get_frames_at_indices(hardware, frame_indices=indices),
++        get_frames_at_indices(reference, frame_indices=indices),
++    )
+diff --git a/test/test_vaapi_hip.py b/test/test_vaapi_hip.py
+new file mode 100644
+index 0000000..7168cba
+--- /dev/null
++++ b/test/test_vaapi_hip.py
+@@ -0,0 +1,185 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""Opt-in tests for the direct VAAPI/HIP GPU path."""
++import gc
++import os
++import shutil
++import subprocess
++from pathlib import Path
++
++import pytest
++import torch
++from torchcodec._core.ops import get_frame_at_index, get_frames_at_indices, get_next_frame
++from .test_vaapi import VIDEO, assert_output, make_decoder
++
++pytestmark = pytest.mark.skipif(not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test")
++DEVICE = os.environ.get("TORCHCODEC_HIP_TEST_DEVICE", "cuda:0")
++
++
++@pytest.mark.parametrize("stream_index", [0, 3])
++def test_seek_batch_and_stream(stream_index):
++    reference = make_decoder("default", stream_index=stream_index)
++    stream = torch.cuda.Stream(device=DEVICE)
++    with torch.cuda.stream(stream):
++        decoder = make_decoder("vaapi_hip", DEVICE, stream_index=stream_index)
++        for _ in range(16):
++            assert_output(get_next_frame(decoder), get_next_frame(reference))
++        for index in [180, 0, 20, 4]:
++            result = get_frame_at_index(decoder, frame_index=index)
++            assert result[0].device == torch.device(DEVICE)
++            assert_output(result, get_frame_at_index(reference, frame_index=index))
++        indices = [8, 2, 8, 0, 20]
++        assert_output(get_frames_at_indices(decoder, frame_indices=indices),
++                      get_frames_at_indices(reference, frame_indices=indices))
++
++
++@pytest.mark.parametrize("filename", ["h265_video.mp4", "testsrc2_vp9.webm", "testsrc2_odd_width_vp9.mp4"])
++def test_codecs_and_edges(filename):
++    reference = make_decoder("default", path=VIDEO.parent / filename)
++    decoder = make_decoder("vaapi_hip", DEVICE, path=VIDEO.parent / filename)
++    for _ in range(8):
++        assert_output(get_next_frame(decoder), get_next_frame(reference))
++
++
++def test_retained_output_and_decoder_teardown():
++    initial_device = torch.cuda.current_device()
++    decoder = make_decoder("vaapi_hip", DEVICE)
++    retained = [get_next_frame(decoder)[0] for _ in range(48)]
++    copies = [frame.clone() for frame in retained]
++    for _ in range(48):
++        get_next_frame(decoder)
++    del decoder
++    gc.collect()
++    assert torch.cuda.current_device() == initial_device
++    for frame, expected in zip(retained, copies):
++        torch.testing.assert_close(frame, expected, rtol=0, atol=0)
++
++
++def test_physical_device_mismatch():
++    if torch.cuda.device_count() < 2:
++        pytest.skip("Requires a second GPU")
++    other = "cuda:1" if DEVICE == "cuda:0" else "cuda:0"
++    with pytest.raises(RuntimeError, match="same physical GPU"):
++        make_decoder("vaapi_hip", other)
++
++
++def test_unsupported_dtype():
++    with pytest.raises(RuntimeError, match="uint8 output only"):
++        make_decoder("vaapi_hip", DEVICE, output_dtype="float32")
++
++
++@pytest.mark.parametrize("filename", ["nasa_13013.mp4", "testsrc2_odd_height_and_width_vp9.mp4"])
++def test_import_cache_cleanup(filename):
++    # Imported object FDs and pools must not accumulate across decoder destruction.
++    gc.collect()
++    before = len(list(Path("/proc/self/fd").iterdir()))
++    for _ in range(12):
++        decoder = make_decoder("vaapi_hip", DEVICE, path=VIDEO.parent / filename)
++        get_next_frame(decoder)
++        del decoder
++    gc.collect()
++    after = len(list(Path("/proc/self/fd").iterdir()))
++    assert after <= before + 2
++
++
++def test_public_video_decoder():
++    from torchcodec.decoders import VideoDecoder, set_cuda_backend
++
++    reference = VideoDecoder(VIDEO)
++    with set_cuda_backend("vaapi_hip"):
++        decoder = VideoDecoder(VIDEO, device=DEVICE)
++    actual = decoder.get_frame_at(4)
++    expected = reference.get_frame_at(4)
++    torch.testing.assert_close(actual.data.cpu(), expected.data, rtol=0, atol=2)
++    assert actual.pts_seconds == expected.pts_seconds
++    assert actual.duration_seconds == expected.duration_seconds
++
++
++def test_p010_rejected():
++    decoder = make_decoder("vaapi_hip", DEVICE, path=VIDEO.parent / "testsrc2_hdr.mp4")
++    with pytest.raises(RuntimeError, match="NV12 video only"):
++        get_next_frame(decoder)
++
++
++@pytest.mark.parametrize("filename", ["testsrc2_odd_height_vp9.mp4", "testsrc2_odd_height_and_width_vp9.mp4"])
++def test_odd_height_colour_seek_and_batch(filename):
++    path = VIDEO.parent / filename
++    reference = make_decoder("default", path=path)
++    decoder = make_decoder("vaapi_hip", DEVICE, path=path)
++    for _ in range(16):
++        assert_output(get_next_frame(decoder), get_next_frame(reference))
++    for index in [20, 0, 4, 2]:
++        assert_output(get_frame_at_index(decoder, frame_index=index),
++                      get_frame_at_index(reference, frame_index=index))
++    indices = [8, 2, 8, 0, 20]
++    assert_output(get_frames_at_indices(decoder, frame_indices=indices),
++                  get_frames_at_indices(reference, frame_indices=indices))
++
++
++def test_implicit_current_device():
++    from torchcodec.decoders import VideoDecoder, set_cuda_backend
++
++    with torch.cuda.device(DEVICE), set_cuda_backend("vaapi_hip"):
++        decoder = VideoDecoder(VIDEO, device="cuda")
++        assert decoder.get_frame_at(0).data.device == torch.device(DEVICE)
++
++
++@pytest.mark.parametrize("filename", ["bt601_full_range.mp4", "bt709_full_range.mp4"])
++def test_full_range_colour(filename):
++    reference = make_decoder("default", path=VIDEO.parent / filename)
++    decoder = make_decoder("vaapi_hip", DEVICE, path=VIDEO.parent / filename)
++    assert_output(get_next_frame(decoder), get_next_frame(reference))
++
++
++def test_benchmark_clip_colour():
++    path = VIDEO.parents[1].parent / "work/benchmark-1080p-h264.mp4"
++    if not path.exists():
++        pytest.skip("Synthetic benchmark clip has not been generated")
++    reference = make_decoder("default", path=path)
++    decoder = make_decoder("vaapi_hip", DEVICE, path=path)
++    for index in [0, 20, 120, 239]:
++        assert_output(get_frame_at_index(decoder, frame_index=index),
++                      get_frame_at_index(reference, frame_index=index))
++
++
++# Both CPU conversion routes (width divisible by 32 or filtergraph), colour
++# ranges, and a frame small enough to exercise every boundary filter tap.
++@pytest.mark.parametrize("width,height,colour_range,colorspace", [
++    (320, 241, "tv", "smpte170m"), (321, 241, "tv", "smpte170m"),
++    (321, 240, "tv", "smpte170m"), (319, 239, "tv", "bt709"),
++    (64, 33, "pc", "bt709"), (65, 33, "pc", "bt709"),
++    (33, 65, "pc", "smpte170m"), (32, 65, "pc", "smpte170m"),
++    (17, 17, "tv", "smpte170m"), (16, 17, "tv", "smpte170m"),
++    (17, 16, "tv", "smpte170m"), (320, 241, "tv", "bt709"),
++    (320, 241, "pc", "bt709"), (320, 241, "tv", "bt2020nc"),
++])
++def test_generated_odd_dimensions(tmp_path, width, height, colour_range, colorspace):
++    ffmpeg = shutil.which("ffmpeg")
++    if ffmpeg is None:
++        pytest.skip("FFmpeg CLI with libvpx-vp9 is needed for synthetic geometry tests")
++    path = tmp_path / "odd-dimensions.webm"
++    command = [ffmpeg, "-v", "error", "-f", "lavfi", "-i",
++               f"testsrc=size={width}x{height}:rate=10,format=yuv420p",
++               "-frames:v", "24", "-c:v", "libvpx-vp9", "-threads", "2", "-b:v", "0", "-crf", "18",
++               "-color_range", colour_range, "-colorspace", colorspace, str(path)]
++    subprocess.run(command, check=True, capture_output=True)
++    reference = make_decoder("default", path=path)
++    stream = torch.cuda.Stream(device=DEVICE)
++    with torch.cuda.stream(stream):
++        decoder = make_decoder("vaapi_hip", DEVICE, path=path)
++        retained = []
++        for _ in range(24):
++            actual, expected = get_next_frame(decoder), get_next_frame(reference)
++            assert actual[0].shape[-2:] == (height, width)
++            assert_output(actual, expected)
++            retained.append((actual[0], actual[0].clone()))
++        for index in [20, 0, 4, 2]:
++            assert_output(get_frame_at_index(decoder, frame_index=index),
++                          get_frame_at_index(reference, frame_index=index))
++        indices = [8, 2, 8, 0, 20]
++        assert_output(get_frames_at_indices(decoder, frame_indices=indices),
++                      get_frames_at_indices(reference, frame_indices=indices))
++        del decoder
++        for actual, expected in retained:
++            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+diff --git a/tools/vaapi/README.md b/tools/vaapi/README.md
+new file mode 100644
+index 0000000..f52aa2b
+--- /dev/null
++++ b/tools/vaapi/README.md
+@@ -0,0 +1,201 @@
++# Experimental VAAPI baseline
++
++Base: TorchCodec 31c3b0bd65d4950eb6df854b77ecf944cf873f8b.
++This opt-in backend performs VAAPI video decoding, downloads surfaces through FFmpeg,
++normalizes downloaded NV12 losslessly to planar YUV420P, and delegates colour
++conversion and transforms to the existing CPU implementation. This normalization
++keeps swscale chroma upsampling consistent with the software-decoding path.
++It returns CPU tensors or copies them to a PyTorch CUDA device (including ROCm).
++It is a correctness baseline; it does not implement zero-copy or HIP colour conversion.
++No performance improvement is claimed.
++
++## Build and exercise after the SDK and PyTorch rebuild
++
++Activate the completed Rockbuilder environment and export ROCM_HOME, ROCM_PATH,
++PATH and CMAKE_PREFIX_PATH to the completed SDK, as Rockbuilder does.
++Build this isolated checkout with
++`ENABLE_VAAPI=ON ENABLE_CUDA=0 BUILD_AGAINST_ALL_FFMPEG_FROM_S3=1 python -m build --wheel --no-isolation`.
++Install the resulting wheel in an isolated test environment with the matching PyTorch.
++Do not copy changes into the Rockbuilder-managed source tree before its clean/build cycle:
++Rockbuilder may replace that checkout. The normal application configuration is unchanged.
++
++Select the decoder through the existing core API:
++
++```python
++from torchcodec._core.ops import add_video_stream, create_from_file, get_next_frame
++
++decoder = create_from_file("input.mp4")
++add_video_stream(decoder, device="cpu", device_variant="vaapi")
++frame, pts, duration = get_next_frame(decoder)
++```
++
++Set `TORCHCODEC_VAAPI_DEVICE=/dev/dri/renderD128` explicitly before creating the decoder.
++Use `device="cuda:0"` for GPU tensors. The render node and output tensor device are
++independent in this host-staged baseline: do not infer GPU ordinals from DRM node numbers.
++The public VideoDecoder constructor is unchanged; this is an experimental core API variant.
++Unsupported decoder configurations fail instead of silently falling back to software decode.
++Encoding and audio are outside the backend's scope.
++
++```bash
++TORCHCODEC_TEST_VAAPI=1 TORCHCODEC_VAAPI_DEVICE=/dev/dri/renderD128 python -m pytest test/test_vaapi.py
++TORCHCODEC_VAAPI_DEVICE=/dev/dri/renderD128 python benchmarks/bench_vaapi.py test/resources/nasa_13013.mp4
++TORCHCODEC_VAAPI_DEVICE=/dev/dri/renderD129 \
++  python benchmarks/bench_vaapi.py test/resources/nasa_13013.mp4 --device cuda:0
++```
++
++The benchmark times sequential decoding, colour conversion, and tensor transfer after
++opening the decoder. It warms up each path, alternates ordering, and synchronizes GPU work.
++CPU-to-GPU baseline includes the same output transfer. Use representative longer clips;
++short test resources are correctness fixtures, not throughput evidence.
++
++## Independent system-FFmpeg probe
++
++```bash
++python tools/vaapi/probe_ffmpeg.py --node /dev/dri/renderD128 --node /dev/dri/renderD129 --output work/probe
++```
++
++Logs include exact commands, output, and exit status. This probe enforces VAAPI surfaces
++through `hwdownload` and compares NV12 frame checksums against software decoding.
++It does not use or validate the in-progress ROCm SDK.
++
++## Next optimization
++
++Intel torchlib-xpu b54263780a7d5d1bbe818461ad5441a2910d8baf exports VAAPI surfaces
++and imports DMA-BUF objects through Level Zero (`VaDmaBufExport.cpp`). This is a useful
++lifetime-management reference, but its XPU import cannot be used directly for ROCm.
++The local rocDecode source already demonstrates `hipImportExternalMemory` with
++`hipExternalMemoryHandleTypeOpaqueFd` and `hipExternalMemoryGetMappedBuffer` in
++`src/rocdecode/roc_decoder.cpp`.
++
++Next steps are validating AMD surface export/import, mapping DRM nodes to HIP PCI devices,
++checking plane offsets/pitches/modifiers, synchronizing decoder and HIP consumers, and
++keeping surfaces alive until HIP kernels finish. Import success alone does not prove a
++linear, directly usable pixel layout. Then implement HIP NV12/P010 colour conversion and
++compare whole-pipeline latency and throughput to this baseline.
++
++## Alternatives Considered
++
++- Directly port the old HIPified files: they retain NVIDIA NPP dependencies and assume
++  FFmpeg HIP hardware contexts that upstream FFmpeg does not provide.
++- Adopt Intel's full plugin: its device backend and memory import are XPU/Level Zero specific.
++- Use rocDecode directly: promising for GPU-resident frames and existing VAAPI/HIP interop,
++  but requires adapting packet parsing and decoder lifecycle to TorchCodec. Evaluate alongside
++  FFmpeg VAAPI surface interop after the SDK is ready.
++
++## Validated configuration
++
++The prototype wheel built against torch 2.17.0a0+git3cc889f and the completed
++rocm_dev_10_3_0_0e4724d SDK. An isolated test venv uses the rebuilt base PyTorch
++through a site-packages .pth file; the experimental wheel does not replace
++standard TorchCodec in the Rockbuilder venv.
++
++Twenty integration cases passed on each of renderD128 (W7900) and renderD129
++(MI210): CPU/cuda:0/cuda:1 output, uint8/float32 output for H.264 streams 0 and 3,
++seeking, repeated batch indices, HEVC and VP9, and invalid/missing render nodes.
++P010/HDR, encoding and zero-copy are not validated by this test matrix.
++
++The first runtime test exposed NV12-versus-YUV420P RGB conversion differences
++(maximum channel delta 31). Independent FFmpeg checks proved raw stream-3 NV12
++parity and exact RGB parity after planar normalization. The backend now performs
++that normalization before calling the existing CPU colour conversion.
++
++On a synthetic 1080p H.264 test (240 frames, median of three runs), W7900 VAAPI
++to CPU output measured 340.0 fps versus 280.4 fps for software decode. GPU-output
++host staging was slower: W7900 VAAPI to cuda:0 measured 196.4 fps versus 301.0 fps
++for software decode plus copy. Full matrix and caveats are in work/vaapi-validation-results.txt.
++These preliminary synthetic measurements do not establish production workload speedups.
++
++## Direct VAAPI/HIP backend
++
++Build with `ENABLE_VAAPI_HIP=ON ENABLE_CUDA=0` in the completed ROCm/PyTorch
++build environment. This enables VAAPI too and requires libva development headers.
++Set `CMAKE_HIP_ARCHITECTURES` to the deployment GPU architectures. The validation
++wheel includes gfx1100 and gfx90a. A reproducible local command is in
++`work/build_vaapi_hip.sh`.
++
++The optimized wheel is installed in `work/test-venv`; the standard Rockbuilder
++TorchCodec installation has not been replaced. Activate the test environment:
++
++```bash
++source /home/butler/rcb_ai_wsp_torchcodec/torchcodec_vaapi_dev/work/test-venv/bin/activate
++export TORCHCODEC_VAAPI_DEVICE=/dev/dri/renderD128
++```
++
++```python
++from torchcodec.decoders import VideoDecoder, set_cuda_backend
++
++with set_cuda_backend("vaapi_hip"):
++    decoder = VideoDecoder("input.mp4", device="cuda:0")
++frame = decoder.get_frame_at(0)  # RGB uint8 on the GPU
++```
++
++On Felippe, renderD128 pairs with cuda:0 (W7900), and renderD129 with cuda:1
++(MI210). The backend verifies matching PCI addresses rather than assuming DRM
++node numbers match PyTorch ordinals. Device visibility masks are therefore
++handled through the actual HIP device identity.
++
++The path requests linear VAAPI decode surfaces, synchronizes each decoded
++surface, exports and caches DRM PRIME imports into HIP, and writes RGB directly
++into a PyTorch GPU allocation on its current stream. It performs no host pixel
++staging or CPU colour conversion. It synchronizes the conversion stream before
++returning so the decoder cannot recycle a surface while HIP still reads it.
++The cache retains its frame pools, validates linear modifiers and plane bounds,
++and releases mappings and FDs during decoder destruction under the correct device.
++
++This version supports NV12 video, uint8 output, odd and even frame dimensions,
++and no transforms/resizing. Other dtypes, P010/HDR and transforms must use the
++staged `vaapi` path. Unsupported input fails explicitly. Top/left decoder
++cropping is also rejected. Hardware codec size limits still apply: the tested
++VAAPI VP9 driver reports width 16-8192 and height 16-4352. Tiny frames below
++those limits cannot be hardware decoded; 16x17, 17x16 and 17x17 pass.
++
++Odd heights need a distinct chroma conversion path. FFmpeg's unscaled planar
++YUV420P-to-RGB shortcut handles even heights; odd heights use bicubic vertical
++chroma resampling, plus horizontal resampling when the width is also odd.
++The HIP path reproduces that filtering and colour quantization. During decoder
++setup it uses the linked swscale to generate sparse filter tables from synthetic
++gray16 basis signals, preserving its coefficient precision and border behavior.
++The tables are cached per resolution on the GPU. No decoded pixels pass through
++that CPU setup: per-frame resampling and RGB conversion run entirely in HIP.
++RGB tolerance remains two uint8 levels, unchanged from even-size validation.
++
++The portable colour-matrix code was separated from CUDA-only tensor helpers.
++The existing conversion kernels compile as HIP with a portable stream alias;
++edge handling also avoids out-of-bounds and unaligned vector accesses for odd
++widths. NVIDIA CUDA compilation was not available for validation; the CUDA
++source list includes the extracted matrix implementation.
++
++The final matrix has 52 cases per GPU (104 total across both GPUs), including
++staged-backend regressions, direct GPU output, full-range BT.601/BT.709 colour,
++1080p output, odd dimensions, seeking, repeated indices, non-default streams, retained outputs,
++destruction, FD cleanup, physical-device mismatch and unsupported-input errors.
++The HIP-disabled VAAPI wheel also builds successfully in a separate build tree.
++
++Synthetic 1080p H.264 results (240 frames/run, five repeats, median):
++
++| GPU | Software decode + GPU copy | Staged VAAPI | Direct VAAPI/HIP |
++| --- | ---: | ---: | ---: |
++| W7900 | 302 fps | 222 fps | 1190 fps |
++| MI210 | 317 fps | 203 fps | 574 fps |
++
++These measurements include decoding, colour conversion, output placement and
++GPU completion, with one FFmpeg decoder thread. They cover one synthetic clip
++and are not predictions for other codecs, resolutions, or production workloads.
++
++```bash
++TORCHCODEC_TEST_VAAPI=1 TORCHCODEC_TEST_VAAPI_HIP=1 \
++  TORCHCODEC_HIP_TEST_DEVICE=cuda:0 TORCHCODEC_VAAPI_DEVICE=/dev/dri/renderD128 \
++  python -m pytest test/test_vaapi.py test/test_vaapi_hip.py -q
++TORCHCODEC_VAAPI_DEVICE=/dev/dri/renderD128 python benchmarks/bench_vaapi.py \
++  work/benchmark-1080p-h264.mp4 --device cuda:0 --frames 240 --repeats 5 \
++  --variants default vaapi vaapi_hip
++```
++
++
++Odd-dimension follow-up validation uses 14 generated VP9 cases, including
++limited/full-range colour and widths that select each CPU reference conversion
++route. Both original odd-height clips now pass sequential, seek and batch tests.
++Odd-output retention and repeated decoder cleanup also pass on both GPUs.
++The latest wheel build log is `work/vaapi-hip-odd-build-4.log`; complete test
++logs are `work/vaapi-hip-odd-final-renderD128.log` and its `renderD129` counterpart.
++Benchmark commands and raw output are in `work/vaapi-hip-odd-dimensions-results.txt`.
+diff --git a/tools/vaapi/probe_ffmpeg.py b/tools/vaapi/probe_ffmpeg.py
+new file mode 100644
+index 0000000..b808427
+--- /dev/null
++++ b/tools/vaapi/probe_ffmpeg.py
+@@ -0,0 +1,43 @@
++"""Run system-FFmpeg VAAPI decode checks; this does not validate the ROCm SDK build."""
++
++import argparse
++import shlex
++import subprocess
++from pathlib import Path
++
++
++def run(command, logfile):
++    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
++    logfile.write_text("$ " + shlex.join(command) + "\n" + result.stdout + f"\nexit={result.returncode}\n")
++    result.check_returncode()
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--node", action="append", required=True)
++    parser.add_argument("--output", type=Path, required=True, help="New directory for logs and checksums")
++    args = parser.parse_args()
++    args.output.mkdir(parents=True, exist_ok=False)
++    resources = Path(__file__).resolve().parents[2] / "test/resources"
++    for clip in ["nasa_13013.mp4", "h265_video.mp4", "testsrc2_vp9.webm"]:
++        prefix = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "verbose", "-threads", "1"]
++        suffix = ["-map", "0:v:0", "-frames:v", "30", "-f", "framemd5"]
++        reference = args.output / f"{clip}.cpu.md5"
++        run(prefix + ["-i", str(resources / clip), "-vf", "format=nv12"] + suffix + [str(reference)],
++            args.output / f"{clip}.cpu.log")
++        for node in args.node:
++            stem = f"{clip}.{Path(node).name}"
++            output = args.output / f"{stem}.md5"
++            command = prefix + ["-hwaccel", "vaapi", "-hwaccel_device", node, "-hwaccel_output_format", "vaapi",
++                                "-i", str(resources / clip), "-vf", "hwdownload,format=nv12"] + suffix + [str(output)]
++            run(command, args.output / f"{stem}.log")
++            if reference.read_bytes() != output.read_bytes():
++                raise RuntimeError(f"Decoded checksums differ for {clip} on {node}")
++            count = sum(bool(line.strip()) and not line.startswith("#") for line in output.read_text().splitlines())
++            if count == 0:
++                raise RuntimeError(f"No frames decoded for {clip} on {node}")
++            print(f"PASS {clip} {node}: {count} frames exactly match CPU", flush=True)
++
++
++if __name__ == "__main__":
++    main()
