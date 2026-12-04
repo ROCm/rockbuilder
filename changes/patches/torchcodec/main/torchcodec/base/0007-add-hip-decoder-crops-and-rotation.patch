@@ -1,0 +1,518 @@
+From fb09b19d9f7879a4ff32521ded3da4791e424765 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Fri, 4 Dec 2026 03:07:12 -0800
+Subject: [PATCH] Add HIP decoder crops and metadata rotation
+
+- Support ordered resize/crop/rotation geometry in
+  the direct HIP decoder. Reuse existing transform
+  objects and GPU tensor rotation without CPU pixel
+  staging. Keep batch output allocations intact.
+- Add explicit Crop(size, top=..., left=...) to the
+  Python API. Preserve CenterCrop/RandomCrop rules,
+  seeded per-decoder random positions and bounds.
+- Match FFmpeg center-coordinate nearest-even
+  rounding, including odd source/output geometry.
+  Validate against existing CPU filters; do not
+  silently truncate half-pixel center positions.
+- Apply container metadata rotation before user
+  transforms. Crop converted RGB with GPU rectangle
+  copies; retain high-depth staging, current-stream
+  order, imported surfaces and all temporaries.
+- Keep oversized crops rejected and retain decoder
+  crop guards. No fused ROI colour conversion or
+  direct YUV-transcoder geometry is claimed.
+- Build all six FFmpeg variants for gfx1100/gfx90a.
+  Runtime FFmpeg 6.1.1 passes 63 new geometry cases
+  on each GPU and 50 upstream CPU transform cases.
+  Full regressions pass 374 GPU0 cases (one missing
+  fixture passed separately) and 371 GPU1 cases,
+  with three unsupported AV1 skips on GPU1.
+- Cover NV12/P010, uint8/float32, every odd/even
+  parity, explicit/random/center crops, crop-resize
+  ordering, repeated batch seeks, NHWC, streams,
+  lifetime, bounds and all right-angle metadata.
+- Keep aspect-ratio policies, non-square pixels,
+  explicit rotation and YUV transcoder geometry as
+  separate remaining transform-stage work.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ src/torchcodec/_core/Transform.cpp            |   8 +
+ src/torchcodec/_core/Transform.h              |   4 +
+ .../_core/VaapiHipDeviceInterface.cpp         |  88 ++++++----
+ src/torchcodec/transforms/__init__.py         |   1 +
+ .../transforms/_decoder_transforms.py         |  30 ++++
+ test/test_vaapi_hip_geometry.py               | 157 ++++++++++++++++++
+ test/test_vaapi_hip_resize.py                 |   9 +-
+ tools/vaapi/README.md                         |  29 ++++
+ 8 files changed, 291 insertions(+), 35 deletions(-)
+ create mode 100644 test/test_vaapi_hip_geometry.py
+
+diff --git a/src/torchcodec/_core/Transform.cpp b/src/torchcodec/_core/Transform.cpp
+index 6247c62..547565a 100644
+--- a/src/torchcodec/_core/Transform.cpp
++++ b/src/torchcodec/_core/Transform.cpp
+@@ -125,6 +125,14 @@ void CropTransform::validate(const FrameDims& input_dims) const {
+   }
+ }
+ 
++std::pair<int, int> CropTransform::get_origin(const FrameDims& input_dims) const {
++  validate(input_dims);
++  std::pair<int, int> ret = {
++      x_.value_or(static_cast<int>(std::lrint((input_dims.width - output_dims_.width) / 2.0))),
++      y_.value_or(static_cast<int>(std::lrint((input_dims.height - output_dims_.height) / 2.0)))};
++  return ret;
++}
++
+ Rotation rotation_from_degrees(std::optional<double> degrees) {
+   if (!degrees.has_value()) {
+     return Rotation::NONE;
+diff --git a/src/torchcodec/_core/Transform.h b/src/torchcodec/_core/Transform.h
+index f21edb6..f2bba32 100644
+--- a/src/torchcodec/_core/Transform.h
++++ b/src/torchcodec/_core/Transform.h
+@@ -8,6 +8,7 @@
+ 
+ #include <optional>
+ #include <string>
++#include <utility>
+ #include "Frame.h"
+ #include "Metadata.h"
+ 
+@@ -76,6 +77,8 @@ class CropTransform : public Transform {
+   std::string get_filter_graph_cpu() const override;
+   std::optional<FrameDims> get_output_frame_dims() const override;
+   void validate(const FrameDims& input_dims) const override;
++  // Same nearest-even center and exact coordinates as the existing CPU crop filter.
++  std::pair<int, int> get_origin(const FrameDims& input_dims) const;
+ 
+  private:
+   FrameDims output_dims_;
+@@ -113,6 +116,7 @@ FORCE_PUBLIC_VISIBILITY torch::stable::Tensor rotate_hwc_tensor(
+ class RotationTransform : public Transform {
+  public:
+   RotationTransform(Rotation rotation, const FrameDims& input_dims);
++  Rotation rotation() const { return rotation_; }
+ 
+   std::string get_filter_graph_cpu() const override;
+   std::optional<FrameDims> get_output_frame_dims() const override;
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+index 8ea9d45..a16b4ff 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+@@ -277,7 +277,12 @@ struct VaapiHipDeviceInterface::Impl {
+   SurfaceCache surfaces;
+   CachedColorMatrix matrix;
+   ChromaFilters chroma;
+-  std::vector<FrameDims> resize_dims;
++  struct GeometryStep {
++    FrameDims dims;
++    std::optional<CropTransform> crop;
++    Rotation rotation = Rotation::NONE;
++  };
++  std::vector<GeometryStep> geometry;
+   OutputDtype output_dtype = OutputDtype::UINT8;
+   AVPixelFormat encoder_sw_format = AV_PIX_FMT_NV12;
+ };
+@@ -327,18 +332,24 @@ void VaapiHipDeviceInterface::initialize_color_conversion(
+     const std::vector<std::unique_ptr<Transform>>& transforms,
+     const std::optional<FrameDims>& resized_output_dims) {
+   impl_->output_dtype = options.output_dtype;
+-  impl_->resize_dims.clear();
++  impl_->geometry.clear();
+   for (const auto& transform : transforms) {
+-    STD_TORCH_CHECK(transform->is_resize(),
+-                    "vaapi_hip currently supports Resize transforms only; use vaapi for other transforms");
+     auto dims = transform->get_output_frame_dims();
+     int sample_bytes = impl_->output_dtype == OutputDtype::FLOAT32 ? 2 : 1;
+     STD_TORCH_CHECK(dims && dims->width > 0 && dims->width <= INT_MAX / (3 * sample_bytes) && dims->height > 0,
+-                    "Invalid vaapi_hip resize dimensions");
+-    impl_->resize_dims.push_back(*dims);
++                    "Invalid vaapi_hip transform dimensions");
++    Impl::GeometryStep step{*dims, std::nullopt, Rotation::NONE};
++    if (auto* crop = dynamic_cast<const CropTransform*>(transform.get())) {
++      step.crop = *crop;
++    } else if (auto* rotation = dynamic_cast<const RotationTransform*>(transform.get())) {
++      step.rotation = rotation->rotation();
++    } else {
++      STD_TORCH_CHECK(transform->is_resize(), "Unsupported vaapi_hip geometry transform");
++    }
++    impl_->geometry.push_back(step);
+   }
+-  STD_TORCH_CHECK(!resized_output_dims || !impl_->resize_dims.empty(),
+-                  "vaapi_hip resize output dimensions require a Resize transform");
++  STD_TORCH_CHECK(!resized_output_dims || !impl_->geometry.empty(),
++                  "vaapi_hip output dimensions require a geometry transform");
+ }
+ 
+ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+@@ -362,8 +373,8 @@ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+   auto mapped = map_semiplanar_surface(frame, impl_->surfaces, false);
+   auto& planes = mapped.data;
+   auto& pitches = mapped.pitches;
+-  FrameDims final_dims = impl_->resize_dims.empty() ?
+-      FrameDims(frame.height, frame.width) : impl_->resize_dims.back();
++  FrameDims final_dims = impl_->geometry.empty() ?
++      FrameDims(frame.height, frame.width) : impl_->geometry.back().dims;
+   output.data = pre_allocated_output_tensor.has_value() ? pre_allocated_output_tensor.value() :
+       allocate_empty_hwc_tensor(final_dims, device_, impl_->output_dtype);
+   auto sizes = output.data.sizes();
+@@ -380,16 +391,15 @@ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+   TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
+   auto stream = static_cast<hipStream_t>(native_stream);
+   // Keep all temporary allocations alive until the current stream finishes.
+-  // A list also preserves the semantics of multiple sequential Resize transforms.
++  // A list preserves the order of sequential resize/crop/rotation operations.
+   std::vector<torch::stable::Tensor> temporaries;
+-  bool needs_resize = std::any_of(impl_->resize_dims.begin(), impl_->resize_dims.end(),
+-      [&](const FrameDims& dims) { return dims.width != frame.width || dims.height != frame.height; });
+-  if (needs_resize) {
++  bool needs_geometry = !impl_->geometry.empty();
++  if (needs_geometry) {
+     temporaries.push_back(allocate_empty_hwc_tensor(
+         FrameDims(frame.height, frame.width), device_, impl_->output_dtype));
+   }
+-  auto* rgb = static_cast<uint8_t*>(needs_resize ?
+-      temporaries.back().mutable_data_ptr() : output.data.mutable_data_ptr());
++  auto current = needs_geometry ? temporaries.back() : output.data;
++  auto* rgb = static_cast<uint8_t*>(current.mutable_data_ptr());
+   if (!input16 && frame.height % 2) {
+     impl_->chroma.initialize(frame.width, frame.height);
+     if (output16) {
+@@ -409,33 +419,47 @@ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+   check_hip(hipGetLastError());
+   int current_width = frame.width;
+   int current_height = frame.height;
+-  if (needs_resize) {
+-    for (size_t i = 0; i < impl_->resize_dims.size(); ++i) {
+-      const auto& dims = impl_->resize_dims[i];
+-      bool last = i + 1 == impl_->resize_dims.size();
+-      if (!last) {
+-        temporaries.push_back(allocate_empty_hwc_tensor(dims, device_, impl_->output_dtype));
+-      }
+-      auto* destination = static_cast<uint8_t*>(last ?
+-          output.data.mutable_data_ptr() : temporaries.back().mutable_data_ptr());
+-      // The frame allocator uses uint16 staging for FLOAT32 video output;
+-      // interpolation needs actual float storage, so allocate it explicitly.
++  for (size_t i = 0; i < impl_->geometry.size(); ++i) {
++    const auto& step = impl_->geometry[i];
++    const auto& dims = step.dims;
++    bool last = i + 1 == impl_->geometry.size();
++    auto destination_tensor = last ? output.data : allocate_empty_hwc_tensor(dims, device_, impl_->output_dtype);
++    if (!last) {
++      temporaries.push_back(destination_tensor);
++    }
++    auto* destination = static_cast<uint8_t*>(destination_tensor.mutable_data_ptr());
++    int64_t output_pitch = int64_t(dims.width) * 3 * sample_bytes;
++    if (step.crop) {
++      auto [left, top] = step.crop->get_origin(FrameDims(current_height, current_width));
++      const auto* source = rgb + (int64_t(top) * current_width + left) * 3 * sample_bytes;
++      check_hip(hipMemcpy2DAsync(destination, output_pitch, source,
++          int64_t(current_width) * 3 * sample_bytes, output_pitch, dims.height, hipMemcpyDeviceToDevice, stream));
++    } else if (step.rotation != Rotation::NONE) {
++      bool swaps = step.rotation == Rotation::CCW90 || step.rotation == Rotation::CW90;
++      STD_TORCH_CHECK(dims.width == (swaps ? current_height : current_width) &&
++                      dims.height == (swaps ? current_width : current_height), "Rotation dimensions changed");
++      temporaries.push_back(rotate_hwc_tensor(current, step.rotation));
++      check_hip(hipMemcpyAsync(destination, temporaries.back().const_data_ptr(), output_pitch * dims.height,
++          hipMemcpyDeviceToDevice, stream));
++    } else {
++      // RGB float output uses uint16 staging; interpolation scratch is actual float.
+       temporaries.push_back(torch::stable::empty(
+           {current_height, dims.width, 3}, kStableFloat32, std::nullopt, device_));
+       auto* scratch = static_cast<float*>(temporaries.back().mutable_data_ptr());
+       if (output16) {
+         launch_resize_uint16(reinterpret_cast<const uint16_t*>(rgb), reinterpret_cast<uint16_t*>(destination),
+             scratch, current_width, current_height, dims.width, dims.height, 3,
+-            int64_t(current_width) * 6, int64_t(dims.width) * 6, stream);
++            int64_t(current_width) * 6, output_pitch, stream);
+       } else {
+         launch_resize_uint8(rgb, destination, scratch, current_width, current_height,
+-            dims.width, dims.height, 3, int64_t(current_width) * 3, int64_t(dims.width) * 3, stream);
++            dims.width, dims.height, 3, int64_t(current_width) * 3, output_pitch, stream);
+       }
+       check_hip(hipGetLastError());
+-      rgb = destination;
+-      current_width = dims.width;
+-      current_height = dims.height;
+     }
++    current = destination_tensor;
++    rgb = destination;
++    current_width = dims.width;
++    current_height = dims.height;
+   }
+   // Keep the borrowed decoder surface alive until all reads finish. The tensor
+   // remains on PyTorch's current stream, so non-default stream consumers are ordered.
+diff --git a/src/torchcodec/transforms/__init__.py b/src/torchcodec/transforms/__init__.py
+index c676252..85548b0 100644
+--- a/src/torchcodec/transforms/__init__.py
++++ b/src/torchcodec/transforms/__init__.py
+@@ -6,6 +6,7 @@
+ 
+ from ._decoder_transforms import (  # noqa
+     CenterCrop,
++    Crop,
+     DecoderTransform,
+     RandomCrop,
+     Resize,
+diff --git a/src/torchcodec/transforms/_decoder_transforms.py b/src/torchcodec/transforms/_decoder_transforms.py
+index 07a5afa..16eb5e9 100644
+--- a/src/torchcodec/transforms/_decoder_transforms.py
++++ b/src/torchcodec/transforms/_decoder_transforms.py
+@@ -137,6 +137,36 @@ class Resize(DecoderTransform):
+         return cls(size=tv_resize.size)
+ 
+ 
++class Crop(DecoderTransform):
++    """Crop at explicit pixel coordinates without padding.
++
++    Args:
++        size (Sequence[int]): Positive output (height, width).
++        top (int): Nonnegative row coordinate, after metadata rotation.
++        left (int): Nonnegative column coordinate, after metadata rotation.
++
++    The rectangle must fit within the input to this transform. Cropping does
++    not resample pixels. Odd coordinates and dimensions are accepted.
++    """
++
++    def __init__(self, size: Sequence[int], *, top: int, left: int):
++        if len(size) != 2 or any(type(value) is not int or value <= 0 for value in size):
++            raise ValueError("Crop size must contain two positive integers (height, width).")
++        if any(type(value) is not int or value < 0 for value in (top, left)):
++            raise ValueError("Crop top and left must be nonnegative integers.")
++        self.size = tuple(size)
++        self.top = top
++        self.left = left
++
++    def _make_transform_spec(self, input_dims: tuple[int | None, int | None]) -> str:
++        ret = f"crop, {self.size[0]}, {self.size[1]}, {self.left}, {self.top}"
++        return ret
++
++    def _get_output_dims(self) -> tuple[int | None, int | None] | None:
++        ret = (self.size[0], self.size[1])
++        return ret
++
++
+ class CenterCrop(DecoderTransform):
+     """Crop the decoded frame to a given size in the center of the frame.
+ 
+diff --git a/test/test_vaapi_hip_geometry.py b/test/test_vaapi_hip_geometry.py
+new file mode 100644
+index 0000000..ed41f9f
+--- /dev/null
++++ b/test/test_vaapi_hip_geometry.py
+@@ -0,0 +1,157 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""Geometry references use independent slices/interpolation/rotation on CPU."""
++import gc
++import json
++import os
++from pathlib import Path
++import subprocess
++
++import pytest
++import torch
++import torch.nn.functional as F
++from torchcodec.decoders import VideoDecoder, set_cuda_backend
++from torchcodec.transforms import CenterCrop, Crop, RandomCrop, Resize
++from .test_vaapi_hip_formats import clips  # noqa: F401
++
++pytestmark = pytest.mark.skipif(not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test")
++DEVICE = os.environ.get("TORCHCODEC_HIP_TEST_DEVICE", "cuda:0")
++VIDEOS = Path("/home/butler/rcb_ai_wsp_torchcodec/torchcodec_tests/videos")
++
++
++def decoder(path, transforms=(), dtype=torch.uint8, dimension_order="NCHW"):
++    with set_cuda_backend("vaapi_hip"):
++        ret = VideoDecoder(path, device=DEVICE, transforms=transforms, output_dtype=dtype,
++                           dimension_order=dimension_order, num_ffmpeg_threads=1)
++    return ret
++
++
++@pytest.mark.parametrize("width,height", [(16, 16), (17, 16), (16, 17), (17, 17)])
++@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32])
++@pytest.mark.parametrize("size", [(1, 1), (7, 9), (16, 16)])
++def test_center_crop_odd_even_seek_batch(width, height, dtype, size):
++    path = VIDEOS / f"vp9-{width}x{height}.webm"
++    baseline = decoder(path, dtype=dtype)
++    cropped = decoder(path, [CenterCrop(size)], dtype)
++    top, left = round((height - size[0]) / 2), round((width - size[1]) / 2)
++    indices = [4, 0, 4, 2]
++    actual = cropped.get_frames_at(indices)
++    expected = baseline.get_frames_at(indices)
++    reference = expected.data[:, :, top:top + size[0], left:left + size[1]]
++    torch.testing.assert_close(actual.data.cpu(), reference.cpu(), rtol=0, atol=0)
++    torch.testing.assert_close(actual.pts_seconds, expected.pts_seconds, rtol=0, atol=0)
++    for index in [3, 0, 1]:
++        torch.testing.assert_close(cropped[index].cpu(), baseline[index][:, top:top + size[0],
++                                                                      left:left + size[1]].cpu(), rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32])
++@pytest.mark.parametrize("width,height", [(128, 128), (129, 128), (128, 129), (129, 129)])
++def test_p010_crop_has_no_precision_loss(clips, dtype, width, height):
++    path, _ = clips(width, height, colour=True)
++    baseline = decoder(path, dtype=dtype)
++    cropped = decoder(path, [CenterCrop((97, 99))], dtype)
++    top, left = round((height - 97) / 2), round((width - 99) / 2)
++    expected = baseline.get_frames_at([8, 2, 8, 0]).data[:, :, top:top + 97, left:left + 99]
++    actual = cropped.get_frames_at([8, 2, 8, 0]).data
++    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("seed", [0, 3, 19, 87])
++def test_random_crop_fixed_per_decoder_and_seed(seed):
++    path = VIDEOS / "vp9-17x17.webm"
++    torch.manual_seed(seed)
++    top = torch.randint(0, 17 - 8 + 1, ()).item()
++    left = torch.randint(0, 17 - 10 + 1, ()).item()
++    torch.manual_seed(seed)
++    cropped = decoder(path, [RandomCrop((8, 10))])
++    baseline = decoder(path)
++    for index in [0, 4, 0, 3]:
++        expected = baseline[index][:, top:top + 8, left:left + 10]
++        torch.testing.assert_close(cropped[index].cpu(), expected.cpu(), rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32])
++def test_crop_resize_order_nhwc_stream_and_lifetime(dtype):
++    path = VIDEOS / "vp9-17x17.webm"
++    baseline = decoder(path, dtype=dtype)
++    expected = baseline.get_frames_at([4, 0, 4, 2]).data.cpu()[:, :, 2:15, 3:14]
++    scale = 65535 if dtype == torch.float32 else 255
++    staging = expected.float() * (scale if dtype == torch.float32 else 1)
++    resized = F.interpolate(staging, size=(9, 19), mode="bilinear", align_corners=False, antialias=True)
++    expected = resized.round().clamp(0, scale)[:, :, 1:8, 2:17]
++    expected = expected / scale if dtype == torch.float32 else expected.to(dtype)
++    stream = torch.cuda.Stream(device=DEVICE)
++    with torch.cuda.stream(stream):
++        actual_decoder = decoder(path, [CenterCrop((13, 11)), Resize((9, 19)), CenterCrop((7, 15))],
++                                 dtype, "NHWC")
++        actual = actual_decoder.get_frames_at([4, 0, 4, 2]).data
++        del actual_decoder
++        gc.collect()
++        torch.testing.assert_close(actual.cpu(), expected.permute(0, 2, 3, 1), rtol=0,
++                                   atol=2 / 65535 if dtype == torch.float32 else 1)
++
++
++@pytest.mark.parametrize("size", [(18, 17), (17, 18), (18, 18)])
++def test_oversize_crop_retains_upstream_rejection(size):
++    with pytest.raises(RuntimeError, match="greater than input"):
++        decoder(VIDEOS / "vp9-17x17.webm", [CenterCrop(size)])
++
++
++@pytest.mark.parametrize("angle,k", [(90, 1), (180, 2), (270, 3)])
++@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32])
++def test_metadata_rotation_then_crop(tmp_path, angle, k, dtype):
++    source = VIDEOS / "vp9-17x16.webm"
++    path = tmp_path / "rotated.mp4"
++    command = ["ffmpeg", "-v", "error", "-display_rotation", str(angle), "-i", str(source),
++               "-c", "copy", str(path)]
++    subprocess.run(command, check=True, capture_output=True)
++    probe = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)],
++                           check=True, capture_output=True)
++    metadata = json.loads(probe.stdout)["streams"][0]
++    assert any("rotation" in side for side in metadata["side_data_list"])
++    baseline = decoder(source, dtype=dtype)
++    rotated = decoder(path, dtype=dtype)
++    cropped = decoder(path, [CenterCrop((9, 11))], dtype)
++    for index in [0, 4, 0]:
++        expected = torch.rot90(baseline[index].cpu(), k, (-2, -1))
++        torch.testing.assert_close(rotated[index].cpu(), expected, rtol=0, atol=0)
++        top, left = round((expected.shape[-2] - 9) / 2), round((expected.shape[-1] - 11) / 2)
++        torch.testing.assert_close(cropped[index].cpu(), expected[:, top:top + 9, left:left + 11], rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("width,height", [(128, 128), (129, 128), (128, 129), (129, 129)])
++def test_center_origin_agrees_with_existing_cpu_filter(clips, width, height):
++    path, _ = clips(width, height)
++    original = VideoDecoder(path, device="cpu", output_dtype=torch.float32)[0]
++    cropped = VideoDecoder(path, device="cpu", output_dtype=torch.float32,
++                           transforms=[CenterCrop((97, 99))])[0]
++    top, left = round((height - 97) / 2), round((width - 99) / 2)
++    torch.testing.assert_close(cropped, original[:, top:top + 97, left:left + 99], rtol=0, atol=4 / 65535)
++    gpu = decoder(path, [CenterCrop((97, 99))], torch.float32)[0]
++    baseline = decoder(path, dtype=torch.float32)[0]
++    torch.testing.assert_close(gpu.cpu(), baseline[:, top:top + 97, left:left + 99].cpu(), rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("top,left,size", [(0, 0, (17, 17)), (1, 3, (9, 11)), (16, 16, (1, 1))])
++@pytest.mark.parametrize("dtype", [torch.uint8, torch.float32])
++def test_explicit_crop_odd_coordinates(top, left, size, dtype):
++    path = VIDEOS / "vp9-17x17.webm"
++    baseline = decoder(path, dtype=dtype)
++    cropped = decoder(path, [Crop(size, top=top, left=left)], dtype)
++    indices = [4, 0, 4, 2]
++    expected = baseline.get_frames_at(indices).data[:, :, top:top + size[0], left:left + size[1]]
++    torch.testing.assert_close(cropped.get_frames_at(indices).data.cpu(), expected.cpu(), rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("size,top,left", [((0, 1), 0, 0), ((1, 1), -1, 0), ((1, 1), 0, True),
++                                         ((1.5, 1), 0, 0), ((1, 1, 1), 0, 0)])
++def test_explicit_crop_validation(size, top, left):
++    with pytest.raises(ValueError):
++        Crop(size, top=top, left=left)
++
++
++def test_explicit_crop_out_of_bounds_rejected():
++    with pytest.raises(RuntimeError, match="out of bounds"):
++        decoder(VIDEOS / "vp9-17x17.webm", [Crop((7, 9), top=11, left=9)])
+diff --git a/test/test_vaapi_hip_resize.py b/test/test_vaapi_hip_resize.py
+index 3c7a2da..674e143 100644
+--- a/test/test_vaapi_hip_resize.py
++++ b/test/test_vaapi_hip_resize.py
+@@ -76,6 +76,9 @@ def test_resize_nhwc():
+     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=1)
+ 
+ 
+-def test_crop_still_rejected():
+-    with set_cuda_backend("vaapi_hip"), pytest.raises(RuntimeError, match="Resize transforms only"):
+-        VideoDecoder(VIDEOS / "vp9-17x17.webm", device=DEVICE, transforms=[CenterCrop((16, 16))])
++def test_center_crop_supported():
++    path = VIDEOS / "vp9-17x17.webm"
++    expected = decoder(path)[0][:, :16, :16]
++    with set_cuda_backend("vaapi_hip"):
++        cropped = VideoDecoder(path, device=DEVICE, transforms=[CenterCrop((16, 16))])
++    torch.testing.assert_close(cropped[0].cpu(), expected.cpu(), rtol=0, atol=0)
+diff --git a/tools/vaapi/README.md b/tools/vaapi/README.md
+index 76037f9..5abdc3d 100644
+--- a/tools/vaapi/README.md
++++ b/tools/vaapi/README.md
+@@ -565,3 +565,32 @@ Independent raw YUV references and actual Main10/AV1 decoding verify precision,
+ colour/range, fractional timestamps, layout, batches, current streams and invalid
+ inputs in test/test_vaapi_hip_p010_encoding.py. Keep this change separate from
+ patch0005, which records the preceding tested P010 decode/HDR checkpoint.
++
++
++### HIP decoder geometry checkpoint: crops and metadata rotation
++
++The direct backend now accepts existing CenterCrop/RandomCrop transforms and the
++new explicit Crop((height, width), top=row, left=column). Crops are exact RGB pixel
++rectangles after conversion, on GPU, including odd coordinates/dimensions. They
++compose in list order with Resize, preserving uint8 or high-precision staging.
++RandomCrop chooses its location once per decoder using the existing seeded rules.
++CenterCrop matches the existing FFmpeg filter: nearest-even rounding of half-pixel
++center origins. Oversize crops retain the existing rejection; no padding is added.
++
++Container metadata rotation (90/180/270 degrees) is applied before user transforms,
++using the existing GPU tensor rotation helper and retaining all buffers until the
++current stream completes. Batch-preallocated output storage is respected. This
++checkpoint does not add an arbitrary-angle or explicit user Rotate transform.
++
++Decoded RGB remains on the same GPU. Crops use device-to-device rectangle copies;
++rotation currently uses contiguous GPU tensor rotation plus a device copy into the
++output. Full-resolution colour conversion precedes these transforms: no fused ROI
++conversion, zero-copy crop claim or YUV-chroma phase change is introduced.
++
++63 new geometry cases cover every source parity, NV12/P010, uint8/float32, explicit,
++center/random crops, nearest-even CPU parity, ordering, NHWC, repeated batched seeks,
++stream/lifetime and metadata rotation. 50 upstream public CPU transform cases pass.
++Full regressions: 374 GPU0 cases (one initially skipped fixture passed separately),
++371 GPU1 cases with three unsupported AV1 skips. Existing uint8 tolerances unchanged.
++Aspect-ratio policies, sample-aspect-ratio correction, explicit rotation API and
++geometry in direct YUV transcoding remain subsequent transform-stage work.

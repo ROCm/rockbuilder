@@ -160,3 +160,22 @@ application reproduces source byte-for-byte. Newer nightly runtime remains untes
 See torchcodec_tests/res_5 for the immutable format-stage results, wheel, inputs,
 patches, hashes, test sources, reproduction scripts and stated limitations.
 Backends remain optional and OFF in this checkout's unmodified nightly config.
+
+
+Seventh patch: 0007-add-hip-decoder-crops-and-rotation.patch
+
+Adds ordered CenterCrop, RandomCrop and explicit Crop(size, top=..., left=...)
+to the direct GPU decoder, plus metadata rotation before user transforms. Reuses
+the existing GPU tensor rotation helper and exact GPU rectangle copies. NV12/P010,
+uint8/float32, odd coordinates/dimensions, batches and current streams supported.
+Center origins match existing FFmpeg nearest-even rounding; no padding is added.
+
+63 new geometry cases pass on each GPU; full regressions pass 374 GPU0 cases
+(one initially missing fixture passes separately) and 371 GPU1 cases/3 AV1 skips.
+50 upstream CPU transform cases pass. 72 geometry timing records retain raw data,
+commands and median/min/max in torchcodec_transforms_dev/work. The tested wheel is
+isolated there; res_1 through res_5 remain sealed and unchanged. No res_6 sealed yet.
+All seven patches apply on 31c3b0b and 5d9dc35; runtime validation uses 31c3b0b.
+Aspect-ratio policies, non-square pixels, explicit rotation API and geometry in the
+direct YUV transcoder remain pending. Full RGB conversion precedes geometry; no
+fused ROI conversion or zero-copy-crop performance claim is made.
