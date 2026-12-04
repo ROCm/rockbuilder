@@ -239,3 +239,15 @@ both backends and the matching HIP architecture flags as in the saved build scri
   benchmark; it is not the res_1/res_4 full regression throughput matrix.
   See tools/vaapi/README.md and work/build_streams.sh in the saved sources/results.
   Patches are integrated here; nightly config still defaults VAAPI/HIP OFF.
+
+0012-optimize-separable-yuv-reductions.patch
+  Use separable float triangle filtering for substantial axis-aligned YUV
+  reductions, preserving sample coordinates/chroma phases and quantizing once.
+  Gate small/weak cases; retain the direct sampler for other geometry/borders.
+  Adds bounded scratch, no extra synchronization or CPU pixel staging.
+  At most one-code floating-point differences; nine CPU-reference GPU cases.
+  Full518 W7900/514 MI210 pass,4 unsupported AV1 skips;59 CPU pass.
+  Native kernel work is faster;160 paired end-to-end timings average only+0.20%.
+  No general application FPS gain claimed. Reproductions/results: res_10.
+  Number0011 remains reserved for the separate asynchronous experiment and is
+  intentionally absent from users/lamikr/torchcodec_amdgpu. No worker added here.
