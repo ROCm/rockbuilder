@@ -239,3 +239,30 @@ both backends and the matching HIP architecture flags as in the saved build scri
   benchmark; it is not the res_1/res_4 full regression throughput matrix.
   See tools/vaapi/README.md and work/build_streams.sh in the saved sources/results.
   Patches are integrated here; nightly config still defaults VAAPI/HIP OFF.
+
+0011-add-bounded-asynchronous-gpu-transcode-decoding.patch
+  Opt-in bounded decode-ahead for direct GPU transcoding: pipeline_depth=3;
+  synchronous default0 preserved, supported range0..16. One native worker owns
+  demux/video decode; the caller owns ordered geometry/audio/encoding/muxing.
+  Preserve VFR timing and all copied/encoded stream policies. Frame/pool references
+  retain surfaces; reserve decoder pool headroom for the queue. Bound queued
+  compressed bytes separately from leading pre-header bytes using the existing
+  packet_buffer_limit. Cancel and join producer on consumer errors; propagate
+  malformed-packet/decoder errors and clean up only new output files.
+  Retain required HIP/VAAPI synchronization and the encoder's established async
+  depth. No CPU pixel staging, tensor-decoder worker or standalone-encoder worker.
+  Deeper encoder-depth experiment excluded after repeatable long-clip pixel
+  differences on W7900; cause not localized, CLI control did not reproduce.
+  Full opt-in regression527 W7900 passes;523 MI210 passes/4 unsupported AV1 skips;
+  59 CPU transform/metadata and13 CPU encoder checks pass. All6 FFmpeg variants
+  compile, runtime6.1.1 only. New18 tests cover depths0/1/3/16, long/short strict
+  sampled pixel/PTS equality, custom stream, invalid options and error/FD cleanup.
+  All eleven patches apply on31c3b0b and5d9dc35; newer nightly application only.
+  Initial tested tree897c272737b247a585829eddc069f8e7785adb8a used a second
+  header demuxer; the corrected patch avoids that scan with mutex-protected packet
+  reads/header queries and snapshots stream clocks/media types before muxing.
+  Current tested treeece31f806080d170068ad088e72bfc021d78f163. res_8 is immutable
+  before baseline; res_9 contains explicit depth3 campaign and depth0/3 controls,
+  exact wheel, source, scripts and exploratory evidence. Initial gains are small;
+  no universal throughput improvement is claimed. Prior restrictions unchanged.
+  The nightly configuration still defaults ENABLE_VAAPI/ENABLE_VAAPI_HIP to OFF.

@@ -1,0 +1,799 @@
+From 6ba615d23900f97489dd89ded1046eac89efc5cd Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Fri, 4 Dec 2026 11:32:26 -0800
+Subject: [PATCH] Add bounded asynchronous GPU transcode
+ decoding
+
+- Keep synchronous execution as the default.
+  Opt in with pipeline_depth=3; allow1 through16.
+- Give one producer demux/video-decode ownership.
+  Bound the FIFO of frame and packet events;
+  caller owns geometry, audio, encode and mux.
+- Preserve FIFO ordering, VFR duration lookahead,
+  copied tracks, metadata and shared timeline.
+  Initial concurrent header reads used another
+  demuxer; controls exposed duplicate scan cost.
+  Replace it with mutex-protected packet reads
+  and header access. Snapshot copied stream
+  clocks/media types and encoded-audio clocks
+  before concurrent muxing; no second scan.
+- Reserve extra decoder hardware surfaces before
+  pool initialization. Large queues otherwise
+  exhaust the default VAAPI surface pool.
+- Retain frame and pool references across the
+  queue. Keep required VAAPI waits and HIP write
+  completion before external-memory submission.
+  Do not stage video pixels through host memory.
+- Bound queued compressed bytes separately from
+  leading pre-header packets with the existing
+  packet_buffer_limit. Reject oversized packets.
+  Codec and muxer buffers remain separate bounds.
+- Cancel blocked producers, propagate worker
+  failures and join before codec destruction.
+  Keep exclusive output creation/error cleanup.
+- Keep the encoder asynchronous depth unchanged.
+  A deeper-encoder experiment changed long-clip
+  pixels on W7900; it is excluded and retained
+  separately for investigation. Cause unlocalized.
+- Validate18 new tests per GPU: queue depths,
+  exact decoded pixels/timing, nondefault stream,
+  long clips, invalid arguments, cancellation,
+  malformed late packets and callback/FD cleanup.
+- Full opt-in regression:527 W7900 passes and523
+  MI210 passes with4 unsupported AV1 skips.
+  CPU transforms/metadata59 and encoders13 pass.
+  Build all6 FFmpeg variants; runtime is6.1.1
+  with matching rebuilt torch on31c3b0b.
+- Preserve res_8 baseline and save opt-in res_9
+  comparisons with exact inputs, raw repeats,
+  wheel, sources and patches. Initial speed gains
+  are small; no universal acceleration claim.
+  Tensor decode and standalone encode APIs do
+  not acquire workers from this change.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ src/torchcodec/_core/Encoder.cpp              |  14 +-
+ src/torchcodec/_core/Encoder.h                |   2 +
+ src/torchcodec/_core/PacketDecoder.cpp        |   9 +-
+ src/torchcodec/_core/PacketDecoder.h          |   2 +-
+ src/torchcodec/_core/Transcode.cpp            | 233 ++++++++++++++----
+ src/torchcodec/_core/Transcode.h              |   2 +-
+ .../_core/VaapiHipDeviceInterface.cpp         |   3 +
+ src/torchcodec/_core/custom_ops.cpp           |   8 +-
+ src/torchcodec/encoders/_transcode.py         |  16 +-
+ test/test_vaapi_hip_pipeline.py               | 121 +++++++++
+ tools/vaapi/README.md                         |  48 +++-
+ 11 files changed, 394 insertions(+), 64 deletions(-)
+ create mode 100644 test/test_vaapi_hip_pipeline.py
+
+diff --git a/src/torchcodec/_core/Encoder.cpp b/src/torchcodec/_core/Encoder.cpp
+index babddd1..423a3aa 100644
+--- a/src/torchcodec/_core/Encoder.cpp
++++ b/src/torchcodec/_core/Encoder.cpp
+@@ -755,6 +755,7 @@ void MultiStreamEncoder::initialize_packet_copy() {
+     }
+ #endif
+     copy_outputs_.emplace(index, output);
++    copy_inputs_.emplace(index, std::make_pair(input->time_base, input->codecpar->codec_type));
+   }
+ }
+ 
+@@ -762,21 +763,21 @@ void MultiStreamEncoder::copy_packet(const AVPacket& input) {
+   STD_TORCH_CHECK(header_written_ && !closed_ && copy_source_, "Packet copy output is not open");
+   auto found = copy_outputs_.find(input.stream_index);
+   STD_TORCH_CHECK(found != copy_outputs_.end(), "Packet stream not selected for copy");
+-  const auto* source = copy_source_->streams[input.stream_index];
+-  STD_TORCH_CHECK(source->time_base.num > 0 && source->time_base.den > 0 && input.pts != AV_NOPTS_VALUE &&
+-                  (source->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || input.dts != AV_NOPTS_VALUE),
++  auto [source_time_base, media_type] = copy_inputs_.at(input.stream_index);
++  STD_TORCH_CHECK(source_time_base.num > 0 && source_time_base.den > 0 && input.pts != AV_NOPTS_VALUE &&
++                  (media_type != AVMEDIA_TYPE_AUDIO || input.dts != AV_NOPTS_VALUE),
+                   "Copied packets require valid time bases and presentation/decode timestamps");
+   auto* output = found->second;
+   UniqueAVPacket packet(av_packet_clone(&input));
+   STD_TORCH_CHECK(packet, "Cannot retain compressed packet");
+-  int64_t offset = av_rescale_q(copy_origin_, copy_origin_time_base_, source->time_base);
++  int64_t offset = av_rescale_q(copy_origin_, copy_origin_time_base_, source_time_base);
+   for (auto* timestamp : {&packet->pts, &packet->dts}) {
+     if (*timestamp != AV_NOPTS_VALUE) {
+       *timestamp = subtract_copy_offset(*timestamp, offset);
+       STD_TORCH_CHECK(*timestamp != AV_NOPTS_VALUE, "Copied timestamp collides with missing-PTS sentinel");
+     }
+   }
+-  av_packet_rescale_ts(packet.get(), source->time_base, output->time_base);
++  av_packet_rescale_ts(packet.get(), source_time_base, output->time_base);
+   if (packet->dts != AV_NOPTS_VALUE) {
+     auto previous = copy_last_dts_.find(input.stream_index);
+     STD_TORCH_CHECK(previous == copy_last_dts_.end() || packet->dts > previous->second ||
+@@ -956,6 +957,7 @@ void MultiStreamEncoder::set_transcode_audio(int index, const AVStream& source,
+   STD_TORCH_CHECK(source.time_base.num > 0 && source.time_base.den > 0, "Invalid audio time base");
+   auto& stream = audio_streams_[index];
+   stream.transcode_source = &source;
++  stream.transcode_time_base = source.time_base;
+   stream.transcode_codec = codec;
+ }
+ 
+@@ -984,7 +986,7 @@ void MultiStreamEncoder::add_audio_frame(const AVFrame& frame, int index) {
+ #endif
+   int64_t pts = get_pts_or_dts(frame);
+   STD_TORCH_CHECK(pts != AV_NOPTS_VALUE, "Audio transcoding requires timestamps");
+-  auto input_base = stream.transcode_source->time_base;
++  auto input_base = stream.transcode_time_base;
+   if (stream.input_first_pts == AV_NOPTS_VALUE) {
+     stream.input_first_pts = pts;
+     stream.input_format = frame.format;
+diff --git a/src/torchcodec/_core/Encoder.h b/src/torchcodec/_core/Encoder.h
+index 7c9b829..ba78336 100644
+--- a/src/torchcodec/_core/Encoder.h
++++ b/src/torchcodec/_core/Encoder.h
+@@ -117,6 +117,7 @@ class FORCE_PUBLIC_VISIBILITY MultiStreamEncoder {
+     UniqueSwrContext swr_context;
+     UniqueAVAudioFifo av_audio_fifo;
+     const AVStream* transcode_source = nullptr;
++    AVRational transcode_time_base{0, 1};
+     std::string transcode_codec;
+     int64_t input_first_pts = AV_NOPTS_VALUE;
+     int64_t input_samples = 0;
+@@ -161,6 +162,7 @@ class FORCE_PUBLIC_VISIBILITY MultiStreamEncoder {
+   const AVFormatContext* copy_source_ = nullptr;
+   std::vector<int> copy_indices_;
+   std::map<int, AVStream*> copy_outputs_;
++  std::map<int, std::pair<AVRational, AVMediaType>> copy_inputs_;
+   std::map<int, int64_t> copy_last_dts_;
+   int copy_video_index_ = -1;
+   bool copy_metadata_ = false;
+diff --git a/src/torchcodec/_core/PacketDecoder.cpp b/src/torchcodec/_core/PacketDecoder.cpp
+index 3859a50..a9dad97 100644
+--- a/src/torchcodec/_core/PacketDecoder.cpp
++++ b/src/torchcodec/_core/PacketDecoder.cpp
+@@ -19,7 +19,7 @@ SharedAVCodecContext open_codec_context(
+     const AVRational& time_base,
+     const AVCodec* av_codec,
+     DeviceInterface* device_interface,
+-    std::optional<int> thread_count) {
++    std::optional<int> thread_count, int extra_hw_frames = 0) {
+   AVCodecContext* raw_codec_context = avcodec_alloc_context3(av_codec);
+   STD_TORCH_CHECK(
+       raw_codec_context != nullptr, "Failed to allocate codec context");
+@@ -31,6 +31,7 @@ SharedAVCodecContext open_codec_context(
+ 
+   codec_context->thread_count = thread_count.value_or(0);
+   codec_context->pkt_timebase = time_base;
++  codec_context->extra_hw_frames = extra_hw_frames;
+ 
+   // We must register the hardware device context with the codec context before
+   // calling avcodec_open2(). Otherwise, decoding will happen on the CPU and not
+@@ -91,7 +92,7 @@ PacketDecoder::PacketDecoder(
+     const CodecParameters& codec_parameters,
+     const StableDevice& device,
+     std::optional<int> ffmpeg_thread_count,
+-    std::string_view device_variant) {
++    std::string_view device_variant, int extra_hw_frames) {
+   const AVCodecParameters& codecpar = *codec_parameters.codecpar;
+   media_type_ = codecpar.codec_type;
+ 
+@@ -120,8 +121,8 @@ PacketDecoder::PacketDecoder(
+   }
+ 
+   const AVCodec* av_codec = find_decoder(codecpar, device_interface_.get());
+-  codec_context_ = create_and_open_codec_context(
+-      codec_parameters, av_codec, device_interface_.get(), ffmpeg_thread_count);
++  codec_context_ = open_codec_context(
++      codecpar, time_base_, av_codec, device_interface_.get(), ffmpeg_thread_count, extra_hw_frames);
+   device_interface_->initialize(codec_context_);
+ 
+   if (is_audio) {
+diff --git a/src/torchcodec/_core/PacketDecoder.h b/src/torchcodec/_core/PacketDecoder.h
+index 7920f5d..c5fd281 100644
+--- a/src/torchcodec/_core/PacketDecoder.h
++++ b/src/torchcodec/_core/PacketDecoder.h
+@@ -47,7 +47,7 @@ class FORCE_PUBLIC_VISIBILITY PacketDecoder {
+       const StableDevice& device = StableDevice(kStableCPU),
+       std::optional<int> ffmpeg_thread_count = std::nullopt);
+   PacketDecoder(const CodecParameters& codec_parameters, const StableDevice& device,
+-      std::optional<int> ffmpeg_thread_count, std::string_view device_variant);
++      std::optional<int> ffmpeg_thread_count, std::string_view device_variant, int extra_hw_frames = 0);
+ 
+   // Feed one packet to the decoder. Borrows `packet` (does not take ownership).
+   int send_packet(const AVPacket& packet);
+diff --git a/src/torchcodec/_core/Transcode.cpp b/src/torchcodec/_core/Transcode.cpp
+index ae13f0a..47ddddf 100644
+--- a/src/torchcodec/_core/Transcode.cpp
++++ b/src/torchcodec/_core/Transcode.cpp
+@@ -10,9 +10,105 @@
+ #include <cmath>
+ #include <deque>
+ #include <algorithm>
++#include <condition_variable>
++#include <exception>
++#include <mutex>
++#include <thread>
+ 
+ namespace facebook::torchcodec {
+ namespace {
++// One producer owns demux/decode. The caller owns all encoding and muxing.
++// Frame references keep VAAPI surfaces alive until the consumer releases them.
++struct DecodeItem {
++  UniqueAVFrame frame;
++  UniqueAVPacket packet;
++  int64_t bytes = 0;
++};
++
++class DecodeQueue {
++ public:
++  DecodeQueue(int depth, int64_t byte_limit) : depth_(depth), byte_limit_(byte_limit) {}
++  ~DecodeQueue() {
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      cancelled_ = true;
++    }
++    changed_.notify_all();
++    if (worker_.joinable()) {
++      worker_.join();
++    }
++  }
++
++  template <typename Function>
++  void start(Function produce) {
++    worker_ = std::thread([this, produce]() {
++      try {
++        produce();
++      } catch (...) {
++        std::lock_guard<std::mutex> lock(mutex_);
++        error_ = std::current_exception();
++      }
++      {
++        std::lock_guard<std::mutex> lock(mutex_);
++        finished_ = true;
++      }
++      changed_.notify_all();
++    });
++  }
++
++  bool push(DecodeItem item) {
++    STD_TORCH_CHECK(item.bytes <= byte_limit_, "Decoded pipeline packet exceeds packet_buffer_limit");
++    std::unique_lock<std::mutex> lock(mutex_);
++    changed_.wait(lock, [&]() {
++      return cancelled_ || (items_.size() < size_t(depth_) && item.bytes <= byte_limit_ - bytes_);
++    });
++    bool ret = !cancelled_;
++    if (ret) {
++      bytes_ += item.bytes;
++      items_.push_back(std::move(item));
++    }
++    lock.unlock();
++    changed_.notify_all();
++    return ret;
++  }
++
++  std::optional<DecodeItem> pop() {
++    std::unique_lock<std::mutex> lock(mutex_);
++    changed_.wait(lock, [&]() { return !items_.empty() || finished_; });
++    std::optional<DecodeItem> ret;
++    if (!items_.empty()) {
++      ret.emplace(std::move(items_.front()));
++      items_.pop_front();
++      bytes_ -= ret->bytes;
++    } else if (error_) {
++      std::rethrow_exception(error_);
++    }
++    lock.unlock();
++    changed_.notify_all();
++    return ret;
++  }
++
++ private:
++  int depth_;
++  int64_t byte_limit_, bytes_ = 0;
++  std::mutex mutex_;
++  std::condition_variable changed_;
++  std::deque<DecodeItem> items_;
++  bool cancelled_ = false, finished_ = false;
++  std::exception_ptr error_;
++  std::thread worker_;
++};
++
++int64_t packet_bytes(const AVPacket& packet) {
++  STD_TORCH_CHECK(packet.size >= 0, "Invalid compressed packet size");
++  int64_t ret = sizeof(AVPacket) + packet.size;
++  for (int i = 0; i < packet.side_data_elems; ++i) {
++    STD_TORCH_CHECK(uint64_t(packet.side_data[i].size) <= uint64_t(INT64_MAX - ret), "Packet size overflow");
++    ret += packet.side_data[i].size;
++  }
++  return ret;
++}
++
+ int64_t positive_difference(int64_t later, int64_t earlier) {
+   STD_TORCH_CHECK(later > earlier && uint64_t(later) - uint64_t(earlier) <= uint64_t(INT64_MAX),
+                   "Transcode timestamps must be present and strictly increasing");
+@@ -37,7 +133,7 @@ TranscodeResult transcode_video(
+     bool encode_audio, const std::string& audio_codec,
+     std::optional<int> audio_rate,
+     std::optional<int> audio_channels,
+-    std::optional<int> audio_bitrate) {
++    std::optional<int> audio_bitrate, int pipeline_depth) {
+   StableDevice target(device);
+   STD_TORCH_CHECK(target.type() == kStableCUDA, "Direct GPU transcoding requires a ROCm GPU device");
+   STD_TORCH_CHECK(codec == "h264_vaapi" || codec == "hevc_vaapi" || codec == "av1_vaapi",
+@@ -45,7 +141,10 @@ TranscodeResult transcode_video(
+   STD_TORCH_CHECK(width.has_value() == height.has_value() &&
+                   (!width || (*width > 0 && *height > 0)), "Supply positive output width and height together");
+   STD_TORCH_CHECK(qp >= 0, "QP must be nonnegative");
++  STD_TORCH_CHECK(pipeline_depth >= 0 && pipeline_depth <= 16, "pipeline_depth must be between 0 and 16");
+   Demuxer demuxer(source);
++  // Serialize header queries with packet reads without rescanning the input.
++  std::mutex demux_mutex;
+   auto selection = stream_index ? demuxer.add_stream(stream_index, std::nullopt) :
+       demuxer.add_stream(std::nullopt, AVMEDIA_TYPE_VIDEO);
+   STD_TORCH_CHECK(selection.second == AVMEDIA_TYPE_VIDEO, "Select a video stream for transcoding");
+@@ -99,7 +198,7 @@ TranscodeResult transcode_video(
+   AVRational frame_rate = parameters.r_frame_rate;
+   STD_TORCH_CHECK(time_base.num > 0 && time_base.den > 0 && frame_rate.num > 0 && frame_rate.den > 0,
+                   "Direct transcoding requires valid stream time base and frame rate metadata");
+-  PacketDecoder decoder(parameters, target, 1, "vaapi_hip");
++  PacketDecoder decoder(parameters, target, 1, "vaapi_hip", pipeline_depth > 0 ? pipeline_depth + 2 : 0);
+   MultiStreamEncoder encoder;
+   struct AudioState {
+     std::unique_ptr<PacketDecoder> decoder;
+@@ -195,7 +294,11 @@ TranscodeResult transcode_video(
+     bool interlaced = frame->interlaced_frame;
+ #endif
+     STD_TORCH_CHECK(!interlaced, "Direct transcoding requires progressive video");
+-    AVRational ratio = av_guess_sample_aspect_ratio(container.get(), container->streams[selection.first], frame.get());
++    AVRational ratio;
++    {
++      std::lock_guard<std::mutex> lock(demux_mutex);
++      ratio = av_guess_sample_aspect_ratio(container.get(), container->streams[selection.first], frame.get());
++    }
+     if (ratio.num <= 0 || ratio.den <= 0) {
+       ratio = AVRational{1, 1};
+     }
+@@ -213,6 +316,7 @@ TranscodeResult transcode_video(
+     int64_t pts = get_pts_or_dts(*frame);
+     STD_TORCH_CHECK(pts != AV_NOPTS_VALUE, "Direct transcoding requires frame timestamps");
+     if (output_stream < 0) {
++      std::unique_lock<std::mutex> header_lock(demux_mutex);
+       source_width = frame->width;
+       source_height = frame->height;
+       STD_TORCH_CHECK(source_width == parameters.codecpar->width && source_height == parameters.codecpar->height,
+@@ -271,6 +375,7 @@ TranscodeResult transcode_video(
+       encoder.set_transcode_transforms(output_stream, std::move(transforms));
+       encoder.set_packet_copy(*container, selection.first, copied, copy_metadata, timeline_origin, time_base);
+       encoder.open(format, std::move(output));
++      header_lock.unlock();
+       for (const auto& packet : waiting_packets) {
+         dispatch_packet(*packet);
+       }
+@@ -287,57 +392,93 @@ TranscodeResult transcode_video(
+     pending = std::move(frame);
+   };
+ 
+-  auto drain = [&]() {
+-    int progress = 0;
+-    while (true) {
+-      UniqueAVFrame frame(av_frame_alloc());
+-      STD_TORCH_CHECK(frame, "Cannot allocate transcode decoder frame");
+-      int status = decoder.receive_frame(frame);
+-      if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) {
+-        drained = status == AVERROR_EOF;
+-        break;
++  auto produce = [&](auto emit) {
++    bool cancelled = false;
++    auto drain = [&]() {
++      int progress = 0;
++      while (true) {
++        UniqueAVFrame frame(av_frame_alloc());
++        STD_TORCH_CHECK(frame, "Cannot allocate transcode decoder frame");
++        int status = decoder.receive_frame(frame);
++        if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) {
++          drained = status == AVERROR_EOF;
++          break;
++        }
++        STD_TORCH_CHECK(status >= 0, "Transcode decode failed: ", get_ffmpeg_error_string_from_error_code(status));
++        if (!emit(DecodeItem{std::move(frame), {}, 0})) {
++          cancelled = true;
++          break;
++        }
++        ++progress;
+       }
+-      STD_TORCH_CHECK(status >= 0, "Transcode decode failed: ", get_ffmpeg_error_string_from_error_code(status));
+-      consume(std::move(frame));
+-      ++progress;
+-    }
+-    return progress;
+-  };
++      return progress;
++    };
+ 
+-  while (auto packet = demuxer.next_packet()) {
+-    if (packet->stream_index != selection.first) {
+-      if (output_stream >= 0) {
+-        dispatch_packet(*packet);
++    while (!cancelled) {
++      UniqueAVPacket packet;
++      {
++        std::lock_guard<std::mutex> lock(demux_mutex);
++        packet = demuxer.next_packet();
++      }
++      if (!packet) {
++        break;
++      }
++      if (packet->stream_index != selection.first) {
++        int64_t bytes = packet_bytes(*packet);
++        cancelled = !emit(DecodeItem{{}, std::move(packet), bytes});
+       } else {
+-        int64_t bytes = sizeof(AVPacket) + packet->size;
+-        for (int i = 0; i < packet->side_data_elems; ++i) {
+-          STD_TORCH_CHECK(uint64_t(packet->side_data[i].size) <= uint64_t(INT64_MAX - bytes), "Packet size overflow");
+-          bytes += packet->side_data[i].size;
++        int status = decoder.send_packet(*packet);
++        if (status == AVERROR(EAGAIN)) {
++          STD_TORCH_CHECK(drain() > 0 || cancelled, "Transcode decoder made no progress");
++          if (!cancelled) {
++            status = decoder.send_packet(*packet);
++          }
++        }
++        if (!cancelled) {
++          STD_TORCH_CHECK(status >= 0, "Transcode packet submission failed: ",
++                          get_ffmpeg_error_string_from_error_code(status));
++          drain();
+         }
+-        STD_TORCH_CHECK(bytes <= packet_buffer_limit - waiting_bytes,
+-                        "Leading copied packets exceed packet_buffer_limit before the first decoded video frame");
+-        waiting_bytes += bytes;
+-        waiting_packets.push_back(std::move(packet));
+       }
+-      continue;
+     }
+-    int status = decoder.send_packet(*packet);
+-    if (status == AVERROR(EAGAIN)) {
+-      STD_TORCH_CHECK(drain() > 0, "Transcode decoder made no progress");
+-      status = decoder.send_packet(*packet);
++    if (!cancelled) {
++      int status = decoder.send_eof();
++      if (status == AVERROR(EAGAIN)) {
++        STD_TORCH_CHECK(drain() > 0 || cancelled, "Transcode decoder made no EOF progress");
++        if (!cancelled) {
++          status = decoder.send_eof();
++        }
++      }
++      if (!cancelled) {
++        STD_TORCH_CHECK(status >= 0 || status == AVERROR_EOF, "Cannot drain transcode decoder: ",
++                        get_ffmpeg_error_string_from_error_code(status));
++        drain();
++      }
+     }
+-    STD_TORCH_CHECK(status >= 0, "Transcode packet submission failed: ",
+-                    get_ffmpeg_error_string_from_error_code(status));
+-    drain();
+-  }
+-  int status = decoder.send_eof();
+-  if (status == AVERROR(EAGAIN)) {
+-    STD_TORCH_CHECK(drain() > 0, "Transcode decoder made no EOF progress");
+-    status = decoder.send_eof();
++  };
++  auto accept = [&](DecodeItem item) {
++    if (item.frame) {
++      consume(std::move(item.frame));
++    } else if (output_stream >= 0) {
++      dispatch_packet(*item.packet);
++    } else {
++      STD_TORCH_CHECK(item.bytes <= packet_buffer_limit - waiting_bytes,
++                      "Leading copied packets exceed packet_buffer_limit before the first decoded video frame");
++      waiting_bytes += item.bytes;
++      waiting_packets.push_back(std::move(item.packet));
++    }
++    return true;
++  };
++  if (pipeline_depth == 0) {
++    produce(accept);
++  } else {
++    DecodeQueue queue(pipeline_depth, packet_buffer_limit);
++    queue.start([&]() { produce([&](DecodeItem item) { return queue.push(std::move(item)); }); });
++    while (auto item = queue.pop()) {
++      accept(std::move(*item));
++    }
++    // Queue destruction joins the producer before decoder state is inspected.
+   }
+-  STD_TORCH_CHECK(status >= 0 || status == AVERROR_EOF, "Cannot drain transcode decoder: ",
+-                  get_ffmpeg_error_string_from_error_code(status));
+-  drain();
+   STD_TORCH_CHECK(drained && pending, "Source has no decodable video frames or did not drain completely");
+   int64_t last_duration = get_duration(*pending);
+   if (last_duration <= 0) {
+diff --git a/src/torchcodec/_core/Transcode.h b/src/torchcodec/_core/Transcode.h
+index a2fed71..bec8d40 100644
+--- a/src/torchcodec/_core/Transcode.h
++++ b/src/torchcodec/_core/Transcode.h
+@@ -24,5 +24,5 @@ TranscodeResult transcode_video(
+     bool encode_audio = false, const std::string& audio_codec = "",
+     std::optional<int> audio_rate = std::nullopt,
+     std::optional<int> audio_channels = std::nullopt,
+-    std::optional<int> audio_bitrate = std::nullopt);
++    std::optional<int> audio_bitrate = std::nullopt, int pipeline_depth = 0);
+ } // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+index 74da88f..d2b948d 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+@@ -141,6 +141,9 @@ AVPixelFormat select_linear_format(AVCodecContext* codec, const AVPixelFormat* f
+       break;
+     }
+     auto* context = reinterpret_cast<AVHWFramesContext*>(frames->data);
++    // We initialize the pool ourselves, so libavcodec's generic pool expansion
++    // does not run. Reserve the bounded decode-ahead frames explicitly.
++    context->initial_pool_size += codec->extra_hw_frames;
+     auto* attributes = new (std::nothrow) LinearAttributes;
+     if (!attributes) {
+       av_buffer_unref(&frames);
+diff --git a/src/torchcodec/_core/custom_ops.cpp b/src/torchcodec/_core/custom_ops.cpp
+index bb6f41c..813dc91 100644
+--- a/src/torchcodec/_core/custom_ops.cpp
++++ b/src/torchcodec/_core/custom_ops.cpp
+@@ -158,7 +158,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(torchcodec_ns, m) {
+         "str transform_specs=\"\", bool copy_audio=False, bool copy_subtitles=False, "
+         "int[] audio_indices=[], int[] subtitle_indices=[], int[] attachment_indices=[], "
+         "bool copy_metadata=False, int packet_buffer_limit=67108864, bool encode_audio=False, str audio_codec=\"\", "
+-        "int? audio_rate=None, int? audio_channels=None, int? audio_bitrate=None) -> (int, int, int, int, int, float)");
++        "int? audio_rate=None, int? audio_channels=None, int? audio_bitrate=None, "
++        "int pipeline_depth=0) -> (int, int, int, int, int, float)");
+   m.def(
+       "streaming_encoder_add_samples(Tensor(a!) encoder, Tensor samples, int stream_index) -> ()");
+   m.def("set_nvdec_cache_capacity(int capacity) -> ()");
+@@ -2189,7 +2190,7 @@ TranscodeResult _transcode_video_file_like(
+     const std::vector<int64_t>& audio_indices, const std::vector<int64_t>& subtitle_indices,
+     const std::vector<int64_t>& attachment_indices, bool copy_metadata, int64_t packet_buffer_limit,
+     bool encode_audio, const std::string& audio_codec, std::optional<int64_t> audio_rate,
+-    std::optional<int64_t> audio_channels, std::optional<int64_t> audio_bitrate) {
++    std::optional<int64_t> audio_channels, std::optional<int64_t> audio_bitrate, int64_t pipeline_depth) {
+   // Adopt callbacks before validation so Python context ownership cannot leak on errors.
+   auto io = adopt_file_like_context(file_like_context);
+   auto holder = std::make_unique<AVIOContextHolder>(std::move(io), true);
+@@ -2204,7 +2205,8 @@ TranscodeResult _transcode_video_file_like(
+       attachment_indices, copy_metadata, packet_buffer_limit, encode_audio, audio_codec,
+       validate_optional_int64_to_int(audio_rate, "audio_rate"),
+       validate_optional_int64_to_int(audio_channels, "audio_channels"),
+-      validate_optional_int64_to_int(audio_bitrate, "audio_bitrate"));
++      validate_optional_int64_to_int(audio_bitrate, "audio_bitrate"),
++      validate_int64_to_int(pipeline_depth, "pipeline_depth"));
+ }
+ 
+ int64_t streaming_encoder_add_audio_stream(
+diff --git a/src/torchcodec/encoders/_transcode.py b/src/torchcodec/encoders/_transcode.py
+index 4ca23b9..ffe1c11 100644
+--- a/src/torchcodec/encoders/_transcode.py
++++ b/src/torchcodec/encoders/_transcode.py
+@@ -33,7 +33,8 @@ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+                     size=None, stream_index=None, qp=18, audio="error", transforms=None,
+                     subtitles="drop", audio_streams=None, subtitle_streams=None, attachment_streams=None,
+                     metadata="drop", packet_buffer_limit=64 * 1024 * 1024,
+-                    audio_codec=None, audio_sample_rate=None, audio_num_channels=None, audio_bit_rate=None
++                    audio_codec=None, audio_sample_rate=None, audio_num_channels=None, audio_bit_rate=None,
++                    pipeline_depth=0
+                     ) -> TranscodeResult:
+     """Transcode one local progressive SDR or supported HDR stream on the GPU.
+ 
+@@ -67,6 +68,15 @@ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+     select encoder settings (container codec default otherwise). Canonical channel
+     layouts and continuous timestamps are required; internal gaps/overlaps or
+     dynamic audio formats are rejected. Audio can outlast video; no shortest trim.
++    ``pipeline_depth`` bounds queued decoded frames/packets (max 16).
++    Zero (default) selects synchronous execution. Set 3 to opt in to decode-ahead.
++    Decode runs ahead on one
++    worker; GPU transforms, encoder and muxer remain ordered on the caller.
++    The encoder keeps its existing in-flight depth. HIP writes still complete
++    before each VAAPI submission, as required by the external-memory handoff.
++    Compressed queued bytes are bounded separately by packet_buffer_limit;
++    leading pre-header buffering has the same independent limit. No frame pixels
++    cross to the CPU. Worker failures propagate and cancellation joins the worker.
+     Output files must not exist. Failure removes only this call's new output.
+ 
+     Requires ENABLE_VAAPI_HIP=ON and TORCHCODEC_VAAPI_DEVICE matching the requested
+@@ -81,6 +91,8 @@ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+     full/limited-range neutral YUV black. Static HDR side data is retained
+     without recomputing content-light statistics after spatial transforms.
+     """
++    if type(pipeline_depth) is not int or not 0 <= pipeline_depth <= 16:
++        raise ValueError("pipeline_depth must be an integer between 0 and 16")
+     source = Path(source)
+     destination = Path(destination)
+     if not source.is_file():
+@@ -153,7 +165,7 @@ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+                                audio == "copy", subtitles == "copy", audio_indices, subtitle_indices,
+                                attachment_indices, metadata == "copy", packet_buffer_limit,
+                                audio == "encode", audio_codec or "", audio_sample_rate,
+-                               audio_num_channels, audio_bit_rate)
++                               audio_num_channels, audio_bit_rate, pipeline_depth)
+         except BaseException:
+             output.close()
+             destination.unlink()
+diff --git a/test/test_vaapi_hip_pipeline.py b/test/test_vaapi_hip_pipeline.py
+new file mode 100644
+index 0000000..e3b1169
+--- /dev/null
++++ b/test/test_vaapi_hip_pipeline.py
+@@ -0,0 +1,121 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""Decode-ahead equivalence, queue bounds, cancellation and lifetime checks."""
++import gc
++import json
++import os
++import subprocess
++from pathlib import Path
++
++import pytest
++import torch
++from torchcodec.decoders import VideoDecoder
++from torchcodec.encoders import transcode_video
++
++pytestmark = pytest.mark.skipif(
++    not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test"
++)
++DEVICE = os.environ.get("TORCHCODEC_HIP_TEST_DEVICE", "cuda:0")
++
++
++@pytest.fixture(scope="module")
++def source(tmp_path_factory):
++    path = tmp_path_factory.mktemp("pipeline-input") / "bframes.mkv"
++    subprocess.run(["ffmpeg", "-v", "error", "-n", "-f", "lavfi", "-i",
++        "testsrc2=size=256x256:rate=30000/1001", "-frames:v", "65", "-c:v", "libx264",
++        "-threads", "2", "-bf", "3", str(path)], check=True, capture_output=True)
++    return path
++
++
++@pytest.mark.parametrize("depth", [1, 3, 16])
++@pytest.mark.parametrize("size", [None, (128, 192)])
++def test_sync_equivalence(source, tmp_path, depth, size):
++    paths = [tmp_path / "sync.mkv", tmp_path / "async.mkv"]
++    results = []
++    stream = torch.cuda.Stream(device=DEVICE)
++    with torch.cuda.stream(stream):
++        for path, value in zip(paths, [0, depth]):
++            results.append(transcode_video(source, path, device=DEVICE, size=size, pipeline_depth=value))
++    assert results[0] == results[1]
++    assert results[0].num_frames == 65
++    decoded = [VideoDecoder(path, num_ffmpeg_threads=1).get_frames_at(list(range(65))) for path in paths]
++    torch.testing.assert_close(decoded[0].data, decoded[1].data, atol=0, rtol=0)
++    torch.testing.assert_close(decoded[0].pts_seconds, decoded[1].pts_seconds, atol=0, rtol=0)
++    torch.testing.assert_close(decoded[0].duration_seconds, decoded[1].duration_seconds, atol=0, rtol=0)
++
++
++@pytest.mark.parametrize("value", [-1, 17, True, 1.5, None])
++def test_invalid_depth(source, tmp_path, value):
++    path = tmp_path / "invalid.mkv"
++    with pytest.raises(ValueError, match="pipeline_depth"):
++        transcode_video(source, path, device=DEVICE, pipeline_depth=value)
++    assert not path.exists()
++
++
++def test_consumer_failure_joins_worker(source, tmp_path):
++    from torchcodec._core._file_like import _ALIVE_CONTEXTS
++    gc.collect()
++    before = len(list(Path("/proc/self/fd").iterdir()))
++    contexts = len(_ALIVE_CONTEXTS)
++    for depth in [1, 3, 16] * 3:
++        path = tmp_path / f"failure-{depth}.mkv"
++        with pytest.raises(RuntimeError, match="even width and height"):
++            transcode_video(source, path, device=DEVICE, size=(127, 128), pipeline_depth=depth)
++        assert not path.exists()
++    gc.collect()
++    assert len(_ALIVE_CONTEXTS) == contexts
++    assert len(list(Path("/proc/self/fd").iterdir())) <= before + 2
++
++
++def test_empty_source_cleans_up(tmp_path):
++    # No decodable video: preflight/EOF must fail without leaking output.
++    source = tmp_path / "empty.mp4"
++    subprocess.run(["ffmpeg", "-v", "error", "-n", "-f", "lavfi", "-i",
++        "testsrc2=size=128x128:rate=24", "-frames:v", "0", "-c:v", "libx264",
++        str(source)], check=True, capture_output=True)
++    path = tmp_path / "output.mkv"
++    with pytest.raises(RuntimeError):
++        transcode_video(source, path, device=DEVICE)
++    assert not path.exists()
++
++
++@pytest.mark.parametrize("depth", [1, 3, 16])
++def test_producer_error_propagates(source, tmp_path, depth):
++    broken = tmp_path / "broken.mkv"
++    data = bytearray(source.read_bytes())
++    packets = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
++        "-show_packets", "-show_entries", "packet=pos,size", "-of", "json", str(source)]))["packets"]
++    packet = packets[-4]
++    # Matroska SimpleBlock payload follows track/timecode/flags (4 bytes).
++    start, size = int(packet["pos"]) + 4, int(packet["size"])
++    data[start:start + size] = b"\xff" * size
++    broken.write_bytes(data)
++    output = tmp_path / "failed.mkv"
++    with pytest.raises(RuntimeError, match="Transcode (packet submission|decode) failed"):
++        transcode_video(broken, output, device=DEVICE, pipeline_depth=depth)
++    assert not output.exists()
++
++
++@pytest.mark.parametrize("size", [None, (360, 640)])
++def test_long_clip_equivalence(tmp_path, size):
++    # Reuse the pinned benchmark corpus where available; this regression is
++    # specifically longer than the short functional fixtures above.
++    source = Path(os.environ.get("TORCHCODEC_PIPELINE_LONG_CLIP",
++        str(Path(__file__).parents[2] / "torchcodec_tests/videos/vp9-1280x720.webm")))
++    if not source.exists():
++        source = tmp_path / "long.webm"
++        subprocess.run(["ffmpeg", "-v", "error", "-n", "-f", "lavfi", "-i",
++            "testsrc2=size=1280x720:rate=30", "-frames:v", "300", "-c:v", "libvpx-vp9",
++            "-threads", "2", "-deadline", "realtime", "-cpu-used", "8", "-crf", "30", "-b:v", "0",
++            str(source)], capture_output=True, check=True)
++    values = []
++    for depth in [0, 3, 16]:
++        output = tmp_path / f"long-{depth}.mkv"
++        result = transcode_video(source, output, device=DEVICE, size=size, pipeline_depth=depth)
++        decoder = VideoDecoder(output, num_ffmpeg_threads=1)
++        assert result.num_frames == len(decoder) == 300
++        values.append(decoder.get_frames_at([0, 150, 299]))
++    for frames in values[1:]:
++        torch.testing.assert_close(values[0].data, frames.data, atol=0, rtol=0)
++        torch.testing.assert_close(values[0].pts_seconds, frames.pts_seconds, atol=0, rtol=0)
+diff --git a/tools/vaapi/README.md b/tools/vaapi/README.md
+index eb732d3..a17a06a 100644
+--- a/tools/vaapi/README.md
++++ b/tools/vaapi/README.md
+@@ -764,4 +764,50 @@ Audio conversion, gap filling and silence trimming are never implicit.
+ 
+ Runtime validation uses the isolated `torchcodec_streams_dev/work/test-venv`,
+ FFmpeg6.1.1, W7900/gfx1100 and MI210/gfx90a. Existing HEVC/AV1 alignment and HDR
+-restrictions remain. Asynchronous pipelining is a separate subsequent stage.
++restrictions remain. The opt-in decode-ahead path is described below.
++
++
++## Bounded asynchronous transcoding
++
++```python
++transcode_video("input.webm", "output.mkv", device="cuda:0",
++                size=(720, 1280), audio="copy", pipeline_depth=3)
++```
++
++`pipeline_depth=0` keeps synchronous execution (the default). Values1 through16
++start one native demux/video-decode worker. A FIFO carries at most that many
++frame/packet events to the calling thread, which owns GPU geometry, audio work,
++video encoding and muxing. Packet reads and header queries use a mutex; copied
++stream clocks/media types and encoded-audio time bases are snapshotted before
++concurrent work. There is no second input scan. This overlaps decode submission with subsequent GPU
++processing and encoding, preserves demux event ordering and retains the existing
++VFR duration lookahead. Decoder hardware-pool headroom includes the requested
++queue depth plus two spare surfaces. Retained AVFrame/pool references protect
++queued surfaces; producer cancellation and errors wake waiters and join the worker
++before codec destruction. Local-file input only; a blocked driver call is not
++forcibly interrupted during cancellation.
++
++Compressed bytes in this FIFO are independently bounded by `packet_buffer_limit`,
++in addition to the existing pre-header leading-packet bound. A single packet
++larger than the FIFO byte limit fails explicitly. These bounds do not claim a
++fixed process-wide GPU/CPU memory ceiling: codec reference pictures, encoder and
++muxer buffers and import caches have their own lifetimes. More queue depth can
++increase memory usage and latency without improving throughput.
++
++No video pixels are staged on the CPU. HIP writes still finish before VAAPI
++consumes a surface; decoder waits, external-memory handoff, ordering and cleanup
++remain required. The encoder keeps its established asynchronous depth. Tensor
++`VideoDecoder` and standalone tensor-encoding calls gain no new worker/prefetch API.
++The original loop already retained a following frame for duration inference and
++VAAPI has internal asynchronous work; deeper decode-ahead is not a universal
++throughput improvement. The measured gains in the initial sweep were small, so
++this option remains opt-in. Use the same files, destination, transforms and quality
++settings when comparing0 and3; synchronize, include close/flush and retain repeats.
++
++A separate experiment increasing VAAPI encoder `async_depth` was rejected from
++this patch: W7900 output showed small, repeatable pixel differences on long clips,
++while MI210 matched. An independent FFmpeg CLI control did not reproduce them.
++The cause is not localized to TorchCodec, Mesa, FFmpeg, firmware or kernel; do not
++assign blame. The experiment and its measurements are preserved separately in
++`res_9`, not included in the supported wheel. The accepted decode-ahead path keeps
++encoder depth unchanged and is checked for decoded-pixel and timestamp equality.
+-- 
+2.43.0
+
