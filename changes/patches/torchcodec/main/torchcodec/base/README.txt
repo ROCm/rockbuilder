@@ -179,3 +179,14 @@ All seven patches apply on 31c3b0b and 5d9dc35; runtime validation uses 31c3b0b.
 Aspect-ratio policies, non-square pixels, explicit rotation API and geometry in the
 direct YUV transcoder remain pending. Full RGB conversion precedes geometry; no
 fused ROI conversion or zero-copy-crop performance claim is made.
+
+
+Eighth patch: 0008-add-aspect-resizing-and-pixel-shape-handling.patch
+
+Adds ResizeAspect fit/letterbox and fill/crop policies with automatic or explicit
+pixel shape, plus explicit right-angle Rotate. Corrects header SAR resolution via
+FFmpeg, including container metadata missing from codecpar. Rotations invert SAR;
+crop preserves it; resize defines square pixels. Reusable transform objects are
+not mutated. Black padding is GPU RGB, preserving uint8/high-precision staging.
+62 new decoder geometry/metadata cases per GPU configuration and 59 upstream CPU
+transform/metadata cases pass in the complete series. No implicit HDR conversion.
