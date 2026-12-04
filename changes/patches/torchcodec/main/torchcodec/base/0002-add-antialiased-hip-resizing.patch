@@ -1,0 +1,457 @@
+From 61a930e91bebc923c028f85bc2ed2cb9fef595aa Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Thu, 3 Dec 2026 16:00:00 -0800
+Subject: [PATCH] Add antialiased HIP frame resizing
+
+- Add GPU resizing through the existing Resize
+  transform API. The direct backend previously rejected
+  transforms before device dispatch.
+
+- Use half-pixel separable bilinear interpolation with
+  antialiasing on downsampling. Keep float
+  intermediates and quantize once per transform.
+  Preserve sequential transform semantics, odd
+  dimensions and one-pixel output dimensions.
+
+- Reuse the validated NV12-to-RGB colour conversion,
+  then resize on the current PyTorch stream. Keep
+  temporary allocations alive until synchronization.
+  Allocate actual float scratch explicitly: the frame
+  allocator uses uint16 staging for FLOAT32 video
+  output.
+
+- Expose a channel-count and byte-pitch based primitive
+  for luma, interleaved UV and RGB. This allows later
+  YUV-domain resizing for encoding without an RGB round
+  trip; that integration is not implemented here.
+
+- Retain explicit rejection of unsupported transforms,
+  decoder top/left crops, non-uint8 and non-NV12 input.
+  Aspect ratio is caller controlled. Cropping,
+  letterboxing, rotation, fusion and scratch caching
+  remain future work.
+
+- Build all six FFmpeg variants for gfx1100 and gfx90a.
+  Run 106 integration cases per GPU: 52 baseline and 54
+  resize cases. Independently validate 36 plane cases
+  with odd pitches, padding and allocation guards. CPU
+  antialiased bilinear reference tolerance is one uint8
+  level.
+
+- Run 144 end-to-end benchmark measurements across
+  eight geometry pairs and both GPUs. These compare CPU
+  resize plus transfer, GPU decode plus PyTorch resize,
+  and integrated GPU decode plus resize. Do not claim a
+  consistent gain over separate PyTorch GPU resizing.
+
+- Validated on upstream base 31c3b0b plus the preceding
+  VAAPI/HIP patch. Check application of the complete
+  series on nightly 5d9dc35; runtime testing on that
+  newer revision remains pending.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+
+---
+
+diff --git a/src/torchcodec/_core/CMakeLists.txt b/src/torchcodec/_core/CMakeLists.txt
+index b965279..2750c03 100644
+--- a/src/torchcodec/_core/CMakeLists.txt
++++ b/src/torchcodec/_core/CMakeLists.txt
+@@ -324,7 +324,8 @@ function(make_torchcodec_libraries
+     endif()
+     if(ENABLE_VAAPI_HIP)
+         set_source_files_properties(color_conversion.cu PROPERTIES LANGUAGE HIP)
+-        list(APPEND core_sources VaapiHipDeviceInterface.cpp ColorConversionMatrix.cpp color_conversion.cu)
++        list(APPEND core_sources VaapiHipDeviceInterface.cpp ColorConversionMatrix.cpp
++            color_conversion.cu GpuResize.hip)
+     endif()
+ 
+     set(core_library_dependencies
+diff --git a/src/torchcodec/_core/GpuResize.h b/src/torchcodec/_core/GpuResize.h
+new file mode 100644
+index 0000000..9d81f04
+--- /dev/null
++++ b/src/torchcodec/_core/GpuResize.h
+@@ -0,0 +1,17 @@
++// Copyright (c) Meta Platforms, Inc. and affiliates.
++// All rights reserved.
++// Licensed under the BSD-style license in the root LICENSE file.
++#pragma once
++#include <hip/hip_runtime.h>
++#include <cstdint>
++
++namespace facebook::torchcodec {
++// Half-pixel, separable bilinear interpolation with antialiasing on reduction.
++// Pixel-interleaved planes support RGB (3), UV (2), and luma (1) without any
++// colour conversion. Scratch needs source_height * output_width * channels floats.
++// All pitches are byte strides; dimensions and channel counts must be positive.
++void launch_resize_uint8(
++    const uint8_t* input, uint8_t* output, float* scratch,
++    int source_width, int source_height, int output_width, int output_height,
++    int channels, int64_t input_pitch, int64_t output_pitch, hipStream_t stream);
++} // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/GpuResize.hip b/src/torchcodec/_core/GpuResize.hip
+new file mode 100644
+index 0000000..df30320
+--- /dev/null
++++ b/src/torchcodec/_core/GpuResize.hip
+@@ -0,0 +1,77 @@
++// Copyright (c) Meta Platforms, Inc. and affiliates.
++// All rights reserved.
++// Licensed under the BSD-style license in the root LICENSE file.
++#include "GpuResize.h"
++
++namespace facebook::torchcodec {
++namespace {
++
++// The triangle widens when reducing a dimension, suppressing aliasing instead
++// of selecting only two input samples. Truncated edge weights are renormalized.
++__device__ void filter_bounds(int index, int source, int destination,
++    float& center, float& support, int& first, int& last) {
++  float scale = float(source) / destination;
++  center = (index + 0.5f) * scale;
++  support = fmaxf(scale, 1.0f);
++  first = max(0, int(center - support + 0.5f));
++  last = min(source, int(center + support + 0.5f));
++}
++
++__global__ void resize_horizontal(const uint8_t* input, float* scratch,
++    int source_width, int source_height, int output_width, int channels, int64_t input_pitch) {
++  int64_t component = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
++  int row = blockIdx.y * blockDim.y + threadIdx.y;
++  if (component >= int64_t(output_width) * channels || row >= source_height) {
++    return;
++  }
++  int x = component / channels;
++  int channel = component % channels;
++  float center, support;
++  int first, last;
++  filter_bounds(x, source_width, output_width, center, support, first, last);
++  float value = 0.0f;
++  float sum = 0.0f;
++  for (int sample = first; sample < last; ++sample) {
++    float weight = fmaxf(0.0f, 1.0f - fabsf((sample + 0.5f - center) / support));
++    value += weight * input[int64_t(row) * input_pitch + int64_t(sample) * channels + channel];
++    sum += weight;
++  }
++  scratch[int64_t(row) * output_width * channels + component] = value / sum;
++}
++
++__global__ void resize_vertical(const float* scratch, uint8_t* output,
++    int source_height, int output_width, int output_height, int channels, int64_t output_pitch) {
++  int64_t component = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
++  int row = blockIdx.y * blockDim.y + threadIdx.y;
++  if (component >= int64_t(output_width) * channels || row >= output_height) {
++    return;
++  }
++  float center, support;
++  int first, last;
++  filter_bounds(row, source_height, output_height, center, support, first, last);
++  float value = 0.0f;
++  float sum = 0.0f;
++  for (int sample = first; sample < last; ++sample) {
++    float weight = fmaxf(0.0f, 1.0f - fabsf((sample + 0.5f - center) / support));
++    value += weight * scratch[int64_t(sample) * output_width * channels + component];
++    sum += weight;
++  }
++  output[int64_t(row) * output_pitch + component] =
++      static_cast<uint8_t>(fminf(255.0f, fmaxf(0.0f, floorf(value / sum + 0.5f))));
++}
++
++} // namespace
++
++void launch_resize_uint8(const uint8_t* input, uint8_t* output, float* scratch,
++    int source_width, int source_height, int output_width, int output_height,
++    int channels, int64_t input_pitch, int64_t output_pitch, hipStream_t stream) {
++  dim3 block(32, 8);
++  dim3 horizontal_grid((int64_t(output_width) * channels + block.x - 1) / block.x,
++      (source_height + block.y - 1) / block.y);
++  dim3 vertical_grid(horizontal_grid.x, (output_height + block.y - 1) / block.y);
++  resize_horizontal<<<horizontal_grid, block, 0, stream>>>(input, scratch,
++      source_width, source_height, output_width, channels, input_pitch);
++  resize_vertical<<<vertical_grid, block, 0, stream>>>(scratch, output,
++      source_height, output_width, output_height, channels, output_pitch);
++}
++} // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/SingleStreamDecoder.cpp b/src/torchcodec/_core/SingleStreamDecoder.cpp
+index 8a0b295..2d09a71 100644
+--- a/src/torchcodec/_core/SingleStreamDecoder.cpp
++++ b/src/torchcodec/_core/SingleStreamDecoder.cpp
+@@ -412,8 +412,9 @@ void SingleStreamDecoder::add_video_stream(
+     const VideoStreamOptions& video_stream_options,
+     std::optional<FrameMappings> custom_frame_mappings) {
+   STD_TORCH_CHECK(
+-      transforms.empty() || video_stream_options.device == kStableCPU,
+-      " Transforms are only supported for CPU devices.");
++      transforms.empty() || video_stream_options.device == kStableCPU ||
++          video_stream_options.device_variant == "vaapi_hip",
++      " Transforms are only supported for CPU devices or the vaapi_hip backend.");
+ 
+   add_stream(
+       stream_index,
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+index 2cc5866..33064b5 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+@@ -5,6 +5,7 @@
+ #define USE_CUDA 1
+ #include "VaapiHipDeviceInterface.h"
+ #include "color_conversion.h"
++#include "GpuResize.h"
+ 
+ extern "C" {
+ #include <libavutil/hwcontext_vaapi.h>
+@@ -201,6 +202,7 @@ struct VaapiHipDeviceInterface::Impl {
+   std::map<std::pair<const void*, VASurfaceID>, std::unique_ptr<Surface>> surfaces;
+   CachedColorMatrix matrix;
+   ChromaFilters chroma;
++  std::vector<FrameDims> resize_dims;
+ };
+ 
+ VaapiHipDeviceInterface::VaapiHipDeviceInterface(const StableDevice& device)
+@@ -240,8 +242,17 @@ void VaapiHipDeviceInterface::initialize_color_conversion(
+     const std::optional<FrameDims>& resized_output_dims) {
+   STD_TORCH_CHECK(options.output_dtype == OutputDtype::UINT8,
+                   "vaapi_hip currently supports uint8 output only; use vaapi for other dtypes");
+-  STD_TORCH_CHECK(transforms.empty() && !resized_output_dims.has_value(),
+-                  "vaapi_hip currently requires untransformed frames; use vaapi for transforms");
++  impl_->resize_dims.clear();
++  for (const auto& transform : transforms) {
++    STD_TORCH_CHECK(transform->is_resize(),
++                    "vaapi_hip currently supports Resize transforms only; use vaapi for other transforms");
++    auto dims = transform->get_output_frame_dims();
++    STD_TORCH_CHECK(dims && dims->width > 0 && dims->width <= INT_MAX / 3 && dims->height > 0,
++                    "Invalid vaapi_hip resize dimensions");
++    impl_->resize_dims.push_back(*dims);
++  }
++  STD_TORCH_CHECK(!resized_output_dims || !impl_->resize_dims.empty(),
++                  "vaapi_hip resize output dimensions require a Resize transform");
+ }
+ 
+ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+@@ -310,10 +321,13 @@ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+     planes[plane] = static_cast<const uint8_t*>(surface.objects[index].pointer) + layer.offset[0];
+     pitches[plane] = layer.pitch[0];
+   }
++  FrameDims final_dims = impl_->resize_dims.empty() ?
++      FrameDims(frame.height, frame.width) : impl_->resize_dims.back();
+   output.data = pre_allocated_output_tensor.has_value() ? pre_allocated_output_tensor.value() :
+-      allocate_empty_hwc_tensor(FrameDims(frame.height, frame.width), device_, OutputDtype::UINT8);
++      allocate_empty_hwc_tensor(final_dims, device_, OutputDtype::UINT8);
+   auto sizes = output.data.sizes();
+-  STD_TORCH_CHECK(sizes.size() == 3 && sizes[0] == frame.height && sizes[1] == frame.width && sizes[2] == 3 &&
++  STD_TORCH_CHECK(sizes.size() == 3 && sizes[0] == final_dims.height && sizes[1] == final_dims.width &&
++                  sizes[2] == 3 &&
+                   output.data.is_contiguous() && output.data.scalar_type() == kStableUInt8 &&
+                   output.data.device().type() == kStableCUDA &&
+                   output.data.device().index() == impl_->device_index,
+@@ -322,7 +336,17 @@ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+   void* native_stream = nullptr;
+   TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
+   auto stream = static_cast<hipStream_t>(native_stream);
+-  auto* rgb = static_cast<uint8_t*>(output.data.mutable_data_ptr());
++  // Keep all temporary allocations alive until the current stream finishes.
++  // A list also preserves the semantics of multiple sequential Resize transforms.
++  std::vector<torch::stable::Tensor> temporaries;
++  bool needs_resize = std::any_of(impl_->resize_dims.begin(), impl_->resize_dims.end(),
++      [&](const FrameDims& dims) { return dims.width != frame.width || dims.height != frame.height; });
++  if (needs_resize) {
++    temporaries.push_back(allocate_empty_hwc_tensor(
++        FrameDims(frame.height, frame.width), device_, OutputDtype::UINT8));
++  }
++  auto* rgb = static_cast<uint8_t*>(needs_resize ?
++      temporaries.back().mutable_data_ptr() : output.data.mutable_data_ptr());
+   if (frame.height % 2) {
+     impl_->chroma.initialize(frame.width, frame.height);
+     launch_odd_height_nv12_to_rgb_kernel(planes[0], planes[1], rgb,
+@@ -333,13 +357,37 @@ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+         pitches[0], pitches[1], frame.width * 3, impl_->matrix.matrix, stream);
+   }
+   check_hip(hipGetLastError());
++  int current_width = frame.width;
++  int current_height = frame.height;
++  if (needs_resize) {
++    for (size_t i = 0; i < impl_->resize_dims.size(); ++i) {
++      const auto& dims = impl_->resize_dims[i];
++      bool last = i + 1 == impl_->resize_dims.size();
++      if (!last) {
++        temporaries.push_back(allocate_empty_hwc_tensor(dims, device_, OutputDtype::UINT8));
++      }
++      auto* destination = static_cast<uint8_t*>(last ?
++          output.data.mutable_data_ptr() : temporaries.back().mutable_data_ptr());
++      // The frame allocator uses uint16 staging for FLOAT32 video output;
++      // interpolation needs actual float storage, so allocate it explicitly.
++      temporaries.push_back(torch::stable::empty(
++          {current_height, dims.width, 3}, kStableFloat32, std::nullopt, device_));
++      auto* scratch = static_cast<float*>(temporaries.back().mutable_data_ptr());
++      launch_resize_uint8(rgb, destination, scratch, current_width, current_height,
++          dims.width, dims.height, 3, int64_t(current_width) * 3, int64_t(dims.width) * 3, stream);
++      check_hip(hipGetLastError());
++      rgb = destination;
++      current_width = dims.width;
++      current_height = dims.height;
++    }
++  }
+   // Keep the borrowed decoder surface alive until all reads finish. The tensor
+   // remains on PyTorch's current stream, so non-default stream consumers are ordered.
+   check_hip(hipStreamSynchronize(stream));
+ }
+ 
+ std::string VaapiHipDeviceInterface::get_details() {
+-  std::string ret = "VAAPI linear surfaces -> HIP RGB uint8; no host pixel staging";
++  std::string ret = "VAAPI linear surfaces -> HIP RGB uint8 + antialiased bilinear resize; no host pixel staging";
+   return ret;
+ }
+ 
+diff --git a/test/test_vaapi_hip_resize.py b/test/test_vaapi_hip_resize.py
+new file mode 100644
+index 0000000..3c7a2da
+--- /dev/null
++++ b/test/test_vaapi_hip_resize.py
+@@ -0,0 +1,81 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""GPU resize matches independent CPU antialiased bilinear interpolation."""
++import os
++from pathlib import Path
++
++import pytest
++import torch
++import torch.nn.functional as F
++from torchcodec.decoders import VideoDecoder, set_cuda_backend
++from torchcodec.transforms import CenterCrop, Resize
++
++pytestmark = pytest.mark.skipif(
++    not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test"
++)
++DEVICE = os.environ.get("TORCHCODEC_HIP_TEST_DEVICE", "cuda:0")
++VIDEOS = Path("/home/butler/rcb_ai_wsp_torchcodec/torchcodec_tests/videos")
++
++
++def decoder(path, sizes=(), dimension_order="NCHW"):
++    with set_cuda_backend("vaapi_hip"):
++        ret = VideoDecoder(path, device=DEVICE, num_ffmpeg_threads=1,
++                           dimension_order=dimension_order, transforms=[Resize(size) for size in sizes])
++    return ret
++
++
++def reference_resize(frame, sizes):
++    ret = frame.cpu()
++    for size in sizes:
++        ret = F.interpolate(ret[None].float(), size=size, mode="bilinear",
++                            align_corners=False, antialias=True)[0].round().clamp(0, 255).to(torch.uint8)
++    return ret
++
++
++@pytest.mark.parametrize("source", [(16, 16), (16, 17), (17, 16), (17, 17), (128, 128), (129, 129)])
++@pytest.mark.parametrize("target", [(1, 1), (1, 17), (17, 1), (7, 9), (16, 16), (17, 17), (33, 64), (65, 33)])
++def test_resize_geometry(source, target):
++    width, height = source
++    path = VIDEOS / f"vp9-{width}x{height}.webm"
++    original = decoder(path)
++    resized = decoder(path, [target])
++    for index in [0, 3]:
++        expected_frame = original.get_frame_at(index)
++        actual = resized.get_frame_at(index)
++        expected = reference_resize(expected_frame.data, [target])
++        assert actual.data.device == torch.device(DEVICE)
++        assert actual.data.shape == (3, *target)
++        torch.testing.assert_close(actual.data.cpu(), expected, rtol=0, atol=1)
++        assert actual.pts_seconds == expected_frame.pts_seconds
++        assert actual.duration_seconds == expected_frame.duration_seconds
++
++
++@pytest.mark.parametrize("sizes", [[(33, 65)], [(65, 33), (17, 19)], [(16, 16)], [(17, 17), (16, 16)]])
++def test_resize_batch_stream_and_lifetime(sizes):
++    path = VIDEOS / "vp9-16x16.webm"
++    original = decoder(path)
++    stream = torch.cuda.Stream(device=DEVICE)
++    with torch.cuda.stream(stream):
++        resized = decoder(path, sizes)
++        indices = [4, 0, 4, 2]
++        frames = resized.get_frames_at(indices)
++        copies = frames.data.clone()
++        for row, index in enumerate(indices):
++            expected = reference_resize(original[index], sizes)
++            torch.testing.assert_close(frames.data[row].cpu(), expected, rtol=0, atol=1)
++        del resized
++        torch.testing.assert_close(frames.data, copies, rtol=0, atol=0)
++
++
++def test_resize_nhwc():
++    path = VIDEOS / "vp9-17x17.webm"
++    expected = reference_resize(decoder(path)[0], [(31, 23)]).permute(1, 2, 0)
++    actual = decoder(path, [(31, 23)], "NHWC")[0]
++    assert actual.shape == (31, 23, 3)
++    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=1)
++
++
++def test_crop_still_rejected():
++    with set_cuda_backend("vaapi_hip"), pytest.raises(RuntimeError, match="Resize transforms only"):
++        VideoDecoder(VIDEOS / "vp9-17x17.webm", device=DEVICE, transforms=[CenterCrop((16, 16))])
+diff --git a/tools/vaapi/README.md b/tools/vaapi/README.md
+index f52aa2b..1a796b3 100644
+--- a/tools/vaapi/README.md
++++ b/tools/vaapi/README.md
+@@ -143,8 +143,9 @@ The cache retains its frame pools, validates linear modifiers and plane bounds,
+ and releases mappings and FDs during decoder destruction under the correct device.
+ 
+ This version supports NV12 video, uint8 output, odd and even frame dimensions,
+-and no transforms/resizing. Other dtypes, P010/HDR and transforms must use the
+-staged `vaapi` path. Unsupported input fails explicitly. Top/left decoder
++and sequences of `torchcodec.transforms.Resize` transforms on GPU. Other dtypes,
++P010/HDR and transforms other than Resize must use the staged `vaapi` path where
++supported. Unsupported input fails explicitly. Top/left decoder
+ cropping is also rejected. Hardware codec size limits still apply: the tested
+ VAAPI VP9 driver reports width 16-8192 and height 16-4352. Tiny frames below
+ those limits cannot be hardware decoded; 16x17, 17x16 and 17x17 pass.
+@@ -199,3 +200,45 @@ Odd-output retention and repeated decoder cleanup also pass on both GPUs.
+ The latest wheel build log is `work/vaapi-hip-odd-build-4.log`; complete test
+ logs are `work/vaapi-hip-odd-final-renderD128.log` and its `renderD129` counterpart.
+ Benchmark commands and raw output are in `work/vaapi-hip-odd-dimensions-results.txt`.
++
++
++## GPU resizing
++
++Use the existing transform API with the direct backend:
++
++```python
++from torchcodec.decoders import VideoDecoder, set_cuda_backend
++from torchcodec.transforms import Resize
++
++with set_cuda_backend("vaapi_hip"):
++    decoder = VideoDecoder("input.mp4", device="cuda:0", transforms=[Resize((224, 224))])
++frame = decoder[0]  # CHW uint8 RGB tensor, shape (3, 224, 224), on cuda:0
++```
++
++Set TORCHCODEC_VAAPI_DEVICE to the matching DRM render node as described above.
++Resize accepts (height, width); independent dimensions stretch the image.
++Aspect ratio is preserved only when the caller supplies proportional dimensions.
++Letterboxing, automatic aspect-ratio policies, cropping and rotation are not
++implemented by this direct backend and must not be silently approximated.
++
++The HIP implementation uses half-pixel bilinear interpolation with antialiasing
++on downsampling. Separable horizontal/vertical passes retain floating-point
++intermediates and quantize uint8 output once per Resize transform. Multiple
++Resize transforms execute in order, including intermediate quantization.
++The decoded NV12 surfaces are converted with the validated GPU colour path,
++then resized on GPU. No decoded pixels are staged through CPU memory.
++The result is not promised to match FFmpeg's YUV-domain CPU resize bit-for-bit.
++Correctness uses an independent CPU float RGB antialiased bilinear reference;
++GPU resize differs by at most one uint8 level in the tested cases.
++
++GpuResize.h exposes a channel-count and byte-stride based plane primitive.
++Luma (one channel), interleaved UV (two), and RGB (three) are tested separately,
++including odd pitches and guard regions. This permits later YUV-domain resizing
++for encoding without an RGB round trip; the encoder integration is not yet done.
++Decode-to-tensor currently converts full-resolution RGB before resizing; fusion
++and cached scratch buffers remain possible performance improvements.
++
++Validation: test/test_vaapi_hip_resize.py covers odd/even source/output sizes,
++upscaling, downscaling, independent stretching, one-pixel output dimensions,
++identity and chained transforms, NHWC, batches, current streams and lifetimes.
++Hardware decode minimum dimensions still apply to inputs, not resized outputs.
