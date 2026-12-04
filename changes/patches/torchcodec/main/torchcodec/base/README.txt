@@ -133,3 +133,30 @@ All five patches reproduce current tested source byte-for-byte on base 31c3b0b.
 Native builds cover six FFmpeg variants; runtime validation uses FFmpeg 6.1.1.
 Enable ENABLE_VAAPI=ON and ENABLE_VAAPI_HIP=ON to build these optional backends;
 this checkout's default nightly configuration does not enable them automatically.
+
+
+Sixth patch: 0006-add-high-precision-p010-tensor-encoding.patch
+
+Adds explicit normalized float32 coded RGB -> P010 HEVC/AV1 tensor encoding in
+both VideoEncoder and streaming Encoder. The shared RGB->YUV kernel retains
+uint8/NV12 defaults, quantizes P010 once, and averages 2x2 chroma before rounding.
+Requires finite [0,1] float32, matching device/dimensions and explicit p010le.
+Range/matrix choices are validated; PQ/HLG tags describe already-coded inputs.
+No automatic transfer conversion, mastering metadata generation or CPU pixel copy.
+Only a four-byte validity flag is read at the existing stream-completion boundary.
+Scalar pair-store fallback handles sample-aligned offsets/pitches safely.
+
+Current full regression: 307 GPU0 cases, 304 GPU1 cases with three unsupported AV1
+skips and 10 CPU regressions pass. Four extra odd-dimension/resource cases pass per
+GPU. Final packaged wheel passes all 35 focused cases on W7900 and 34 with one AV1
+skip on MI210, plus 144 native kernel/storage/canary cases across both GPUs.
+126 new timings cover encoding and explicit HDR tensor operations. Encoder timing
+includes open, GPU conversion, submission, compressed output and flush; preallocated
+input and no file IO. Results at 720p, 1440p and 4K; 1080p remains rejected by the
+existing HEVC/AV1 alignment guard. Equal qp does not imply equal 8/10-bit quality.
+
+All six patches apply on tested 31c3b0b and newer nightly 5d9dc35. The tested base
+application reproduces source byte-for-byte. Newer nightly runtime remains untested.
+See torchcodec_tests/res_5 for the immutable format-stage results, wheel, inputs,
+patches, hashes, test sources, reproduction scripts and stated limitations.
+Backends remain optional and OFF in this checkout's unmodified nightly config.

@@ -1,7 +1,8 @@
 From 6775931566827f7c274b36b75ecad95becd79080 Mon Sep 17 00:00:00 2001
 From: Mika Laitio <mika.laitio@amd.com>
 Date: Thu, 3 Dec 2026 20:45:47 -0800
-Subject: [PATCH] Add P010 precision and explicit HDR operations
+Subject: [PATCH] Add P010 precision and explicit HDR
+ operations
 
 - Import P010 VAAPI planes into HIP with byte-pitch,
   alignment, object-bound and modifier validation.
