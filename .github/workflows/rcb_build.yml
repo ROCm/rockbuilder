@@ -90,7 +90,7 @@ jobs:
     name: rcb_build_${{ inputs.app_cfg_name }}__${{ inputs.amdgpu_family }}__py_${{ inputs.python_version }}
     runs-on: ${{ github.repository_owner == 'ROCm' && 'azure-linux-scale-rocm' || 'ubuntu-24.04' }}
     container:
-      image: docker.io/lamikr/therock_build_manylinux_x86_64:latest
+      image: docker.io/lamikr/therock_build_manylinux_x86_64@sha256:516d517520afe82cf54b9c7d5a5f3358fcdab0cbf01783fa26a98646cc4cebdd
     env:
       OUTPUT_DIR: ${{ github.workspace }}/output
       PACKAGE_DIST_DIR: ${{ github.workspace }}/output/packages/dist
@@ -104,6 +104,7 @@ jobs:
         with:
           repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || '' }}
+          persist-credentials: false
 
       - name: git_config
         run: |
@@ -122,13 +123,15 @@ jobs:
           ls -la /opt/python-shared/cp312-cp312/lib
 
       - name: get_cp_python_base_name
+        env:
+          RCB_PYTHON_VERSION: ${{ inputs.python_version }}
         run: |
           python3 .github/utils/get_python_cp_version.py \
-            --python-version ${{ inputs.python_version }}
+            --python-version "$RCB_PYTHON_VERSION"
 
       - name: add_shared_python_cp_version_dir_to_path
         run: |
-          python_dir="/opt/python-shared/${{ env.cp_version }}"
+          python_dir="/opt/python-shared/${cp_version}"
           if ! [ -x "${python_dir}/bin/python3" ]; then
             echo "ERROR: Could not find python3: ${python_dir}/bin/python3"
             exit 1
@@ -137,10 +140,16 @@ jobs:
           echo "${python_dir}/bin" >> "$GITHUB_PATH"
 
       - name: rockbuilder_config
+        env:
+          RCB_ROCM_VERSION: ${{ inputs.rocm_version }}
+          RCB_AMDGPU_FAMILY: ${{ inputs.amdgpu_family }}
         run: |
-          python3 .github/utils/generate_rockbuilder_wheel_install_cfg.py ${{ inputs.rocm_version }} ${{ inputs.amdgpu_family }} ./rockbuilder.cfg
+          python3 .github/utils/generate_rockbuilder_wheel_install_cfg.py \
+            "$RCB_ROCM_VERSION" "$RCB_AMDGPU_FAMILY" ./rockbuilder.cfg
 
       - name: rockbuilder_build_${{ inputs.app_cfg_name }}
+        env:
+          RCB_APP_CFG_NAME: ${{ inputs.app_cfg_name }}
         run: |
           source ./init_rcb_env.sh
-          python3 ./rockbuilder.py ${{ inputs.app_cfg_name }}
+          python3 ./rockbuilder.py "$RCB_APP_CFG_NAME"
