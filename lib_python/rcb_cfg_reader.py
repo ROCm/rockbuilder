@@ -1,10 +1,8 @@
 import ast
 import configparser
-import os
 import platform
 import sys
 import ast
-import subprocess
 import lib_python.rcb_constants as rcb_const
 from lib_python.config_ui.build_options import normalize_gpu_targets
 from lib_python.utils import get_rocm_home_from_python_wheel_rocm_sdk
@@ -115,30 +113,6 @@ class RCBConfigReader(configparser.ConfigParser):
         else:
             raise FileNotFoundError("File " + str(self.fname) + " not found.")
 
-
-    def _replace_env_variables(self, cmd_str):
-        ret = os.path.expandvars(cmd_str)
-        return ret
-
-    def _exec_subprocess_cmd(self, exec_cmd, exec_dir):
-        ret = True
-        if exec_cmd is not None:
-            exec_dir = self._replace_env_variables(exec_dir)
-            print("exec_cmd: " + exec_cmd)
-            # capture_output=True --> can print output after process exist, not possible to see the output during the build time
-            # capture_output=False --> can print output only during build time
-            # result = subprocess.run(exec_cmd, shell=True, capture_output=True, text=True)
-            result = subprocess.run(
-                exec_cmd, cwd=exec_dir, shell=True, capture_output=False, text=True
-            )
-            if result.returncode == 0:
-                if result.stdout:
-                    print(result.stdout)
-            else:
-                ret = False
-                print(result.stdout)
-                print(f"Error: {result.stderr}")
-        return ret
 
     def _is_rocm_sdk_python_wheel_update_needed(self,
                                                 time_sec):

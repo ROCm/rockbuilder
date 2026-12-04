@@ -112,13 +112,13 @@ def _is_directory_in_env_variable_path(env_variable, directory):
 def exec_subprocess_cmd(exec_cmd, exec_dir):
     ret = True
     if exec_cmd is not None:
+        print("exec_cmd: " + " ".join(exec_cmd))
+        exec_cmd = [_replace_env_variables(arg) for arg in exec_cmd]
         exec_dir = _replace_env_variables(exec_dir)
-        print("exec_cmd: " + exec_cmd)
         # - capture_output=True --> print messages to output only after the process exits.
         # - capture_output=False --> print messages to output only while building
-        # result = subprocess.run(exec_cmd, shell=True, capture_output=True, text=True)
         result = subprocess.run(
-            exec_cmd, cwd=exec_dir, shell=True, capture_output=False, text=True
+            exec_cmd, cwd=exec_dir, shell=False, capture_output=False, text=True
         )
         if result.returncode == 0:
             if result.stdout:
@@ -379,27 +379,25 @@ def install_rocm_sdk_from_python_wheels(rcb_cfg) -> str:
             whl_server_url_base, gpu_targets, whl_version
         )
 
-        rocm_sdk_CMD_UNINSTALL = (sys.executable +
-            " -m pip cache remove rocm_sdk --cache-dir " +
-            (rcb_const.RCB__ROOT_DIR / "pip").as_posix())
-        install_deps_cmd = (
-            sys.executable +
-            " -m pip install setuptools --cache-dir " +
-            (rcb_const.RCB__ROOT_DIR / "pip").as_posix()
-        )
-        rocm_sdk_CMD_INSTALL_base = (
-            sys.executable +
-            " -m pip install " + package_spec + " --force-reinstall --cache-dir " +
-            (rcb_const.RCB__ROOT_DIR / "pip").as_posix()
-        )
-        rocm_sdk_CMD_INSTALL_SDK = rocm_sdk_CMD_INSTALL_base + " --index-url " + whl_server_url_full
-        print("install_deps_cmd: " + install_deps_cmd)
+        pip_cmd = [sys.executable, "-m", "pip"]
+        cache_dir = (rcb_const.RCB__ROOT_DIR / "pip").as_posix()
+        rocm_sdk_CMD_UNINSTALL = pip_cmd + [
+            "cache", "remove", "rocm_sdk", "--cache-dir", cache_dir
+        ]
+        install_deps_cmd = pip_cmd + [
+            "install", "setuptools", "--cache-dir", cache_dir
+        ]
+        rocm_sdk_CMD_INSTALL_SDK = pip_cmd + [
+            "install", package_spec, "--force-reinstall", "--cache-dir",
+            cache_dir, "--index-url", whl_server_url_full
+        ]
+        print("install_deps_cmd: " + " ".join(install_deps_cmd))
         exec_subprocess_cmd(install_deps_cmd, rcb_const.RCB__ROOT_DIR.as_posix())
         # uninstall old
-        print("rocm_sdk_CMD_UNINSTALL: " + rocm_sdk_CMD_UNINSTALL)
+        print("rocm_sdk_CMD_UNINSTALL: " + " ".join(rocm_sdk_CMD_UNINSTALL))
         exec_subprocess_cmd(rocm_sdk_CMD_UNINSTALL, rcb_const.RCB__ROOT_DIR.as_posix())
         # install rocm sdk and pytorch
-        print("rocm_sdk_CMD_INSTALL_SDK: " + rocm_sdk_CMD_INSTALL_SDK)
+        print("rocm_sdk_CMD_INSTALL_SDK: " + " ".join(rocm_sdk_CMD_INSTALL_SDK))
         exec_subprocess_cmd(rocm_sdk_CMD_INSTALL_SDK, rcb_const.RCB__ROOT_DIR.as_posix())
         print("python wheel install commands done")
     except Exception as ex:
@@ -662,8 +660,8 @@ def get_os_memory_info():
             return mem_total_gb, avail_gb
         else:
             # Query free and total physical memory in KB
-            cmd = 'wmic OS get FreePhysicalMemory,TotalVisibleMemorySize /Value'
-            output = subprocess.check_output(cmd, shell=True).decode()
+            cmd = ['wmic', 'OS', 'get', 'FreePhysicalMemory,TotalVisibleMemorySize', '/Value']
+            output = subprocess.check_output(cmd).decode()
             mem_info = dict(line.split('=') for line in output.strip().split('\r\r\n') if '=' in line)
             
             mem_total_gb = int(mem_info['TotalVisibleMemorySize']) / (1024**2)
