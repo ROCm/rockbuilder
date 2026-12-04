@@ -1,0 +1,761 @@
+From 1ad57337dde0b3e54e4f3da0893629b3ef200902 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Fri, 4 Dec 2026 02:39:57 -0800
+Subject: [PATCH] Add high-precision P010 tensor
+ encoding
+
+- Extend the existing RGB-to-NV12 kernel with input
+  and storage templates. Convert normalized float32
+  RGB directly into ten-bit YUV and P010 storage.
+  Keep default uint8/NV12 arithmetic unchanged.
+- Require explicit p010le with HEVC or AV1. Keep
+  one-shot and streaming APIs consistent and validate
+  dtype, dimensions, device, range and colour matrix.
+  Reject constant-luminance BT2020 rather than apply
+  a non-constant-luminance conversion incorrectly.
+- Validate finite bounded inputs on GPU and copy only
+  a four-byte flag to CPU before VAAPI submission.
+  Retain the existing current-stream completion and
+  surface/input lifetime boundary. No host pixel
+  staging or inter-GPU transfer is introduced.
+- Quantize once after 2x2 chroma averaging, keep six
+  unused P010 bits zero and support sample-aligned
+  plane offsets/pitches without vector alignment.
+- Preserve explicit colour/transfer tags without
+  inferring linear light or HDR mastering metadata.
+  Existing encoder dimension and codec capability
+  restrictions still apply; no padding is added.
+- Build all six FFmpeg variants for gfx1100/gfx90a.
+  Runtime FFmpeg 6.1.1 passes 307 GPU0 cases and 304
+  GPU1 cases with three unsupported AV1 skips, plus
+  ten CPU regressions. Four additional odd-geometry
+  and successful/failed-session FD cases pass per GPU.
+- Check independent raw YUV precision/colour/range,
+  actual Main10/AV1 output, fractional timestamps,
+  batches, layouts, streams, invalid values and tags.
+  Native storage/math/canary tests pass 144 cases.
+- Retain 126 encoding/HDR timing measurements with
+  warmup, synchronization, inputs and reproduction
+  commands. Encoder timings include open/convert/
+  encode/flush; input allocation and file IO excluded.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ .../_core/ColorConversionMatrix.cpp           |  27 ++-
+ src/torchcodec/_core/Encoder.cpp              |   6 +-
+ .../_core/VaapiHipDeviceInterface.cpp         |  43 +++-
+ src/torchcodec/_core/color_conversion.cu      |  81 +++++--
+ src/torchcodec/_core/color_conversion.h       |  17 +-
+ .../encoders/_multi_stream_encoder.py         |   9 +-
+ src/torchcodec/encoders/_video_encoder.py     |  25 ++-
+ test/test_vaapi_hip_encoding.py               |   2 +-
+ test/test_vaapi_hip_p010_encoding.py          | 212 ++++++++++++++++++
+ tools/vaapi/README.md                         |  40 ++++
+ 10 files changed, 407 insertions(+), 55 deletions(-)
+ create mode 100644 test/test_vaapi_hip_p010_encoding.py
+
+diff --git a/src/torchcodec/_core/ColorConversionMatrix.cpp b/src/torchcodec/_core/ColorConversionMatrix.cpp
+index 2e25587..7ca8fb2 100644
+--- a/src/torchcodec/_core/ColorConversionMatrix.cpp
++++ b/src/torchcodec/_core/ColorConversionMatrix.cpp
+@@ -141,9 +141,14 @@ void maybe_update_color_matrix(
+ void compute_rgb_to_yuv_matrix(
+     AVColorSpace colorspace,
+     AVColorRange color_range,
+-    float out_matrix[3][4]) {
++    float out_matrix[3][4],
++    int bit_depth,
++    float input_scale) {
+   auto [kr, kg, kb] = get_luma_coefficients(colorspace);
+ 
++  float code_scale = float(1 << (bit_depth - 8));
++  float full_scale = float((1 << bit_depth) - 1) / input_scale;
++  float uv_center = float(1 << (bit_depth - 1));
+   float u_scale = 2.0f * (1.0f - kb);
+   float v_scale = 2.0f * (1.0f - kr);
+ 
+@@ -159,25 +164,25 @@ void compute_rgb_to_yuv_matrix(
+ 
+   if (is_full_range) {
+     for (int i = 0; i < 3; i++) {
+-      out_matrix[0][i] = y_row[i];
+-      out_matrix[1][i] = u_row[i];
+-      out_matrix[2][i] = v_row[i];
++      out_matrix[0][i] = y_row[i] * full_scale;
++      out_matrix[1][i] = u_row[i] * full_scale;
++      out_matrix[2][i] = v_row[i] * full_scale;
+     }
+     out_matrix[0][3] = 0.0f;
+-    out_matrix[1][3] = 128.0f;
+-    out_matrix[2][3] = 128.0f;
++    out_matrix[1][3] = uv_center;
++    out_matrix[2][3] = uv_center;
+   } else {
+     // Limited range: Y scaled to [16, 235], UV scaled to [16, 240]
+-    float y_scale = 219.0f / 255.0f;
+-    float uv_limited_scale = 224.0f / 255.0f;
++    float y_scale = 219.0f * code_scale / input_scale;
++    float uv_limited_scale = 224.0f * code_scale / input_scale;
+     for (int i = 0; i < 3; i++) {
+       out_matrix[0][i] = y_row[i] * y_scale;
+       out_matrix[1][i] = u_row[i] * uv_limited_scale;
+       out_matrix[2][i] = v_row[i] * uv_limited_scale;
+     }
+-    out_matrix[0][3] = 16.0f;
+-    out_matrix[1][3] = 128.0f;
+-    out_matrix[2][3] = 128.0f;
++    out_matrix[0][3] = 16.0f * code_scale;
++    out_matrix[1][3] = uv_center;
++    out_matrix[2][3] = uv_center;
+   }
+ }
+ 
+diff --git a/src/torchcodec/_core/Encoder.cpp b/src/torchcodec/_core/Encoder.cpp
+index f68cdcc..406c0ae 100644
+--- a/src/torchcodec/_core/Encoder.cpp
++++ b/src/torchcodec/_core/Encoder.cpp
+@@ -134,9 +134,11 @@ torch::stable::Tensor validate_frames(
+     const torch::stable::Tensor& frames,
+     const AVCodecContext* av_codec_context = nullptr,
+     DeviceInterface* device_interface = nullptr) {
++  bool p010 = av_codec_context && av_codec_context->pix_fmt == AV_PIX_FMT_VAAPI &&
++      av_codec_context->sw_pix_fmt == AV_PIX_FMT_P010LE;
+   STD_TORCH_CHECK(
+-      frames.scalar_type() == kStableUInt8,
+-      "frames must have uint8 dtype, got ",
++      frames.scalar_type() == (p010 ? kStableFloat32 : kStableUInt8),
++      "frames must have uint8 dtype for NV12 or float32 dtype for explicit P010, got ",
+       frames.scalar_type());
+   STD_TORCH_CHECK(
+       frames.dim() == 4,
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+index 36a4904..8ea9d45 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+@@ -447,8 +447,12 @@ AVPixelFormat VaapiHipDeviceInterface::get_encoding_pixel_format(
+   std::string name = codec.name;
+   STD_TORCH_CHECK(name.size() >= 6 && name.compare(name.size() - 6, 6, "_vaapi") == 0,
+                   "vaapi_hip encoding requires an explicit VAAPI codec such as h264_vaapi");
+-  STD_TORCH_CHECK(!user_pixel_format || *user_pixel_format == "nv12",
+-                  "vaapi_hip encoding currently supports NV12 only; leave pixel_format unset or use nv12");
++  STD_TORCH_CHECK(!user_pixel_format || *user_pixel_format == "nv12" || *user_pixel_format == "p010le",
++                  "vaapi_hip encoding supports nv12 or explicit p010le only");
++  bool p010 = user_pixel_format && *user_pixel_format == "p010le";
++  STD_TORCH_CHECK(!p010 || codec.id == AV_CODEC_ID_HEVC || codec.id == AV_CODEC_ID_AV1,
++                  "P010 tensor encoding requires HEVC or AV1");
++  impl_->encoder_sw_format = p010 ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
+   return AV_PIX_FMT_VAAPI;
+ }
+ 
+@@ -503,11 +507,20 @@ void VaapiHipDeviceInterface::setup_hardware_frame_context_for_encoding(AVCodecC
+ 
+ UniqueAVFrame VaapiHipDeviceInterface::convert_tensor_to_av_frame_for_encoding(
+     const torch::stable::Tensor& tensor, int frame_index, AVCodecContext* context) {
++  bool p010 = impl_->encoder_sw_format == AV_PIX_FMT_P010LE;
+   STD_TORCH_CHECK(context && context->hw_frames_ctx && tensor.dim() == 3 && tensor.sizes()[0] == 3 &&
+                   tensor.sizes()[1] == context->height && tensor.sizes()[2] == context->width &&
+-                  tensor.scalar_type() == kStableUInt8 && tensor.device().type() == kStableCUDA &&
++                  tensor.scalar_type() == (p010 ? kStableFloat32 : kStableUInt8) &&
++                  tensor.device().type() == kStableCUDA &&
+                   tensor.device().index() == impl_->device_index,
+-                  "vaapi_hip encoding requires a matching-device CHW uint8 RGB tensor with the configured dimensions");
++                  "vaapi_hip encoding requires matching-device CHW RGB with configured dimensions; "
++                  "uint8 for NV12, normalized float32 for explicit P010");
++  STD_TORCH_CHECK(!p010 || context->colorspace == AVCOL_SPC_BT709 ||
++                  context->colorspace == AVCOL_SPC_BT470BG || context->colorspace == AVCOL_SPC_SMPTE170M ||
++                  context->colorspace == AVCOL_SPC_BT2020_NCL,
++                  "P010 tensor encoding requires BT601, BT709 or BT2020 non-constant-luminance matrix");
++  STD_TORCH_CHECK(!p010 || context->color_range == AVCOL_RANGE_MPEG || context->color_range == AVCOL_RANGE_JPEG,
++                  "P010 tensor encoding requires limited or full range");
+   StableDeviceGuard guard(impl_->device_index);
+   UniqueAVFrame frame(av_frame_alloc());
+   STD_TORCH_CHECK(frame, "Cannot allocate VAAPI encoder frame");
+@@ -523,19 +536,33 @@ UniqueAVFrame VaapiHipDeviceInterface::convert_tensor_to_av_frame_for_encoding(
+   frame->color_trc = context->color_trc;
+   auto mapped = map_semiplanar_surface(*frame, impl_->surfaces, true);
+   STD_TORCH_CHECK(mapped.pitches[0] % 2 == 0 && mapped.pitches[1] % 2 == 0,
+-                  "VAAPI encoder requires aligned NV12 plane pitches");
++                  "VAAPI encoder requires aligned semiplanar pitches");
+   auto hwc = torch::stable::contiguous(stable_permute(tensor, {1, 2, 0}));
+   float matrix[3][4];
+-  compute_rgb_to_yuv_matrix(context->colorspace, context->color_range, matrix);
++  compute_rgb_to_yuv_matrix(context->colorspace, context->color_range, matrix,
++      p010 ? 10 : 8, p010 ? 1.0f : 255.0f);
+   void* native_stream = nullptr;
+   TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
+   auto stream = static_cast<hipStream_t>(native_stream);
+-  launch_rgb_to_nv12_kernel(static_cast<const uint8_t*>(hwc.const_data_ptr()), mapped.data[0], mapped.data[1],
+-      frame->width, frame->height, frame->width * 3, mapped.pitches[0], mapped.pitches[1], matrix, stream);
++  // Only a validation flag crosses to the host. Surface pixels stay on this GPU.
++  std::optional<torch::stable::Tensor> invalid;
++  int invalid_host = 0;
++  if (p010) {
++    invalid = torch::stable::empty({1}, kStableInt32, std::nullopt, device_);
++    auto* flag = static_cast<int*>(invalid->mutable_data_ptr());
++    check_hip(hipMemsetAsync(flag, 0, sizeof(int), stream));
++    launch_float_rgb_to_p010_kernel(static_cast<const float*>(hwc.const_data_ptr()), mapped.data[0], mapped.data[1],
++        frame->width, frame->height, frame->width * 3, mapped.pitches[0], mapped.pitches[1], matrix, flag, stream);
++    check_hip(hipMemcpyAsync(&invalid_host, flag, sizeof(int), hipMemcpyDeviceToHost, stream));
++  } else {
++    launch_rgb_to_nv12_kernel(static_cast<const uint8_t*>(hwc.const_data_ptr()), mapped.data[0], mapped.data[1],
++        frame->width, frame->height, frame->width * 3, mapped.pitches[0], mapped.pitches[1], matrix, stream);
++  }
+   check_hip(hipGetLastError());
+   // FFmpeg/VAAPI cannot observe PyTorch stream events. Complete writes before
+   // submitting the surface, retaining HWC input and the pool throughout.
+   check_hip(hipStreamSynchronize(stream));
++  STD_TORCH_CHECK(invalid_host == 0, "P010 RGB input must contain finite float32 values in [0, 1]");
+   return frame;
+ }
+ 
+diff --git a/src/torchcodec/_core/color_conversion.cu b/src/torchcodec/_core/color_conversion.cu
+index 5cb1d27..a8db6bf 100644
+--- a/src/torchcodec/_core/color_conversion.cu
++++ b/src/torchcodec/_core/color_conversion.cu
+@@ -415,19 +415,33 @@ void launch_yuv444_to_rgb16_kernel(
+       cm);
+ }
+ 
+-// RGB -> NV12 kernel for encoding.
++// Imported surfaces may have sample-aligned offsets/pitches without vector alignment.
++template <typename Sample, typename Pair>
++__device__ inline void write_sample_pair(Sample* destination, Pair pair) {
++  if (reinterpret_cast<uintptr_t>(destination) % alignof(Pair) == 0) {
++    *reinterpret_cast<Pair*>(destination) = pair;
++  } else {
++    destination[0] = pair.x;
++    destination[1] = pair.y;
++  }
++}
++
++// RGB -> semiplanar 4:2:0 encoding. Quantize once into NV12 or shifted P010.
+ // Each thread processes a 2x2 block: computes Y for all 4 pixels,
+ // averages U and V across the block, and writes to the NV12 planes.
++template <typename Input = uint8_t, typename Sample = uint8_t, typename Pair = uchar2,
++          int BitShift = 0, int MaxValue = 255>
+ __global__ void rgb_to_nv12_kernel(
+-    const uint8_t* __restrict__ rgb_input,
+-    uint8_t* __restrict__ y_plane,
+-    uint8_t* __restrict__ uv_plane,
++    const Input* __restrict__ rgb_input,
++    Sample* __restrict__ y_plane,
++    Sample* __restrict__ uv_plane,
+     int width,
+     int height,
+     int rgb_pitch_elements,
+     int y_pitch_elements,
+     int uv_pitch_elements,
+-    const ColorMatrix cm) {
++    const ColorMatrix cm,
++    int* invalid_values = nullptr) {
+   int x = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+   int y = (blockIdx.y * blockDim.y + threadIdx.y) * 2;
+   if (x + 1 >= width || y + 1 >= height) {
+@@ -435,14 +449,27 @@ __global__ void rgb_to_nv12_kernel(
+   }
+ 
+   // Read 4 RGB pixels from 2x2 block
+-  const uint8_t* row0 = rgb_input + y * rgb_pitch_elements + x * 3;
+-  const uint8_t* row1 = rgb_input + (y + 1) * rgb_pitch_elements + x * 3;
++  const Input* row0 = rgb_input + y * rgb_pitch_elements + x * 3;
++  const Input* row1 = rgb_input + (y + 1) * rgb_pitch_elements + x * 3;
+ 
+   float r00 = row0[0], g00 = row0[1], b00 = row0[2];
+   float r01 = row0[3], g01 = row0[4], b01 = row0[5];
+   float r10 = row1[0], g10 = row1[1], b10 = row1[2];
+   float r11 = row1[3], g11 = row1[4], b11 = row1[5];
+ 
++  // Report invalid normalized input without moving any pixel array to the CPU.
++  if (invalid_values) {
++    bool valid = true;
++    for (int i = 0; i < 6; ++i) {
++      valid = valid && isfinite(row0[i]) && row0[i] >= 0.0f && row0[i] <= 1.0f &&
++          isfinite(row1[i]) && row1[i] >= 0.0f && row1[i] <= 1.0f;
++    }
++    if (!valid) {
++      atomicExch(invalid_values, 1);
++      return;
++    }
++  }
++
+   // Compute Y for all 4 pixels
+   float y00 =
+       cm.m[0][0] * r00 + cm.m[0][1] * g00 + cm.m[0][2] * b00 + cm.m[0][3];
+@@ -454,16 +481,15 @@ __global__ void rgb_to_nv12_kernel(
+       cm.m[0][0] * r11 + cm.m[0][1] * g11 + cm.m[0][2] * b11 + cm.m[0][3];
+ 
+   // Write Y plane
+-  uchar2 y_row0 = {
+-      static_cast<uint8_t>(fminf(fmaxf(roundf(y00), 0.0f), 255.0f)),
+-      static_cast<uint8_t>(fminf(fmaxf(roundf(y01), 0.0f), 255.0f))};
+-  *(reinterpret_cast<uchar2*>(&y_plane[y * y_pitch_elements + x])) = y_row0;
++  Pair y_row0 = {
++      static_cast<Sample>(int(fminf(fmaxf(roundf(y00), 0.0f), float(MaxValue))) << BitShift),
++      static_cast<Sample>(int(fminf(fmaxf(roundf(y01), 0.0f), float(MaxValue))) << BitShift)};
++  write_sample_pair(&y_plane[y * y_pitch_elements + x], y_row0);
+ 
+-  uchar2 y_row1 = {
+-      static_cast<uint8_t>(fminf(fmaxf(roundf(y10), 0.0f), 255.0f)),
+-      static_cast<uint8_t>(fminf(fmaxf(roundf(y11), 0.0f), 255.0f))};
+-  *(reinterpret_cast<uchar2*>(&y_plane[(y + 1) * y_pitch_elements + x])) =
+-      y_row1;
++  Pair y_row1 = {
++      static_cast<Sample>(int(fminf(fmaxf(roundf(y10), 0.0f), float(MaxValue))) << BitShift),
++      static_cast<Sample>(int(fminf(fmaxf(roundf(y11), 0.0f), float(MaxValue))) << BitShift)};
++  write_sample_pair(&y_plane[(y + 1) * y_pitch_elements + x], y_row1);
+ 
+   // Compute U,V for all 4 pixels and average for 4:2:0 subsampling
+   float u00 =
+@@ -488,10 +514,10 @@ __global__ void rgb_to_nv12_kernel(
+   float v_avg = (v00 + v01 + v10 + v11) * 0.25f;
+ 
+   int uv_idx = (y / 2) * uv_pitch_elements + x;
+-  uchar2 uv_pair = {
+-      static_cast<uint8_t>(fminf(fmaxf(roundf(u_avg), 0.0f), 255.0f)),
+-      static_cast<uint8_t>(fminf(fmaxf(roundf(v_avg), 0.0f), 255.0f))};
+-  *(reinterpret_cast<uchar2*>(&uv_plane[uv_idx])) = uv_pair;
++  Pair uv_pair = {
++      static_cast<Sample>(int(fminf(fmaxf(roundf(u_avg), 0.0f), float(MaxValue))) << BitShift),
++      static_cast<Sample>(int(fminf(fmaxf(roundf(v_avg), 0.0f), float(MaxValue))) << BitShift)};
++  write_sample_pair(&uv_plane[uv_idx], uv_pair);
+ }
+ 
+ void launch_rgb_to_nv12_kernel(
+@@ -512,7 +538,7 @@ void launch_rgb_to_nv12_kernel(
+       ((width + 1) / 2 + block.x - 1) / block.x,
+       ((height + 1) / 2 + block.y - 1) / block.y);
+ 
+-  rgb_to_nv12_kernel<<<grid, block, 0, stream>>>(
++  rgb_to_nv12_kernel<><<<grid, block, 0, stream>>>(
+       rgb_input,
+       y_plane,
+       uv_plane,
+@@ -524,4 +550,17 @@ void launch_rgb_to_nv12_kernel(
+       cm);
+ }
+ 
++
++void launch_float_rgb_to_p010_kernel(
++    const float* rgb_input, uint8_t* y_plane, uint8_t* uv_plane,
++    int width, int height, int rgb_pitch, int y_pitch, int uv_pitch,
++    const float color_matrix[3][4], int* invalid_values, ColorConversionStream stream) {
++  const auto& cm = *reinterpret_cast<const ColorMatrix*>(color_matrix);
++  dim3 block(32, 2);
++  dim3 grid((width / 2 + block.x - 1) / block.x, (height / 2 + block.y - 1) / block.y);
++  rgb_to_nv12_kernel<float, uint16_t, ushort2, 6, 1023><<<grid, block, 0, stream>>>(
++      rgb_input, reinterpret_cast<uint16_t*>(y_plane), reinterpret_cast<uint16_t*>(uv_plane),
++      width, height, rgb_pitch, y_pitch / 2, uv_pitch / 2, cm, invalid_values);
++}
++
+ } // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/color_conversion.h b/src/torchcodec/_core/color_conversion.h
+index 6c4385a..349b71a 100644
+--- a/src/torchcodec/_core/color_conversion.h
++++ b/src/torchcodec/_core/color_conversion.h
+@@ -127,13 +127,22 @@ torch::stable::Tensor convert_yuv_frame_to_rgb(
+     CachedColorMatrix& cached_color_matrix);
+ 
+ // Compute the RGB -> YUV color conversion matrix (for encoding).
+-// The matrix operates on uint8 RGB values [0, 255] and produces Y, U, V
+-// values. The 4th column encodes offsets (Y pedestal for limited range,
+-// UV centering at 128).
++// Input RGB spans [0, input_scale]; output samples have bit_depth precision.
++// Defaults preserve uint8 RGB -> NV12. Normalized float RGB -> P010 uses 10, 1.
++// The fourth column encodes the range pedestal and chroma center.
+ void compute_rgb_to_yuv_matrix(
+     AVColorSpace colorspace,
+     AVColorRange color_range,
+-    float out_matrix[3][4]);
++    float out_matrix[3][4],
++    int bit_depth = 8,
++    float input_scale = 255.0f);
++
++// Explicit normalized float RGB -> P010. Pitches are bytes except RGB sample pitch.
++// invalid_values is a stream-ordered zeroed device int, set for NaN/Inf/out-of-range.
++void launch_float_rgb_to_p010_kernel(
++    const float* rgb_input, uint8_t* y_plane, uint8_t* uv_plane,
++    int width, int height, int rgb_pitch, int y_pitch, int uv_pitch,
++    const float color_matrix[3][4], int* invalid_values, ColorConversionStream stream);
+ 
+ void launch_rgb_to_nv12_kernel(
+     const uint8_t* rgb_input,
+diff --git a/src/torchcodec/encoders/_multi_stream_encoder.py b/src/torchcodec/encoders/_multi_stream_encoder.py
+index 594d666..9d2b9b8 100644
+--- a/src/torchcodec/encoders/_multi_stream_encoder.py
++++ b/src/torchcodec/encoders/_multi_stream_encoder.py
+@@ -27,7 +27,10 @@ class VideoStream:
+             frames (``torch.Tensor``): The frames to encode. This must be a 4D
+                 tensor of shape ``(N, C, H, W)`` where N is the number of
+                 frames, C is 3 channels (RGB), H is height, and W is width.
+-                Values must be uint8 in the range ``[0, 255]``. The device of
++                Values must be uint8 in the range ``[0, 255]``. ROCm streams with
++                explicit ``pixel_format="p010le"`` and ``hevc_vaapi``/``av1_vaapi``
++                require float32 coded RGB in ``[0, 1]`` instead. No automatic
++                transfer-function conversion or HDR metadata creation occurs. The device of
+                 the tensor must match the ``device`` passed to
+                 :meth:`Encoder.add_video`.
+         """
+@@ -141,7 +144,9 @@ class Encoder:
+                 See :ref:`codec_selection` for details.
+             pixel_format (str, optional): The pixel format for encoding (e.g.,
+                 ``"yuv420p"``). If not specified, uses codec's default format.
+-                Must be left as ``None`` when encoding on CUDA.
++                For VAAPI/HIP, use ``None``/``"nv12"`` for uint8 RGB, or explicit
++                ``"p010le"`` for normalized float32 RGB with HEVC/AV1. For NVIDIA
++                CUDA, leave this as ``None``.
+                 See :ref:`pixel_format` for details.
+             crf (int or float, optional): Constant Rate Factor for encoding
+                 quality. Lower values mean better quality. Valid range depends
+diff --git a/src/torchcodec/encoders/_video_encoder.py b/src/torchcodec/encoders/_video_encoder.py
+index 7483c71..6982331 100644
+--- a/src/torchcodec/encoders/_video_encoder.py
++++ b/src/torchcodec/encoders/_video_encoder.py
+@@ -24,7 +24,10 @@ class VideoEncoder:
+         frames (``torch.Tensor``): The frames to encode. This must be a 4D
+             tensor of shape ``(N, C, H, W)`` where N is the number of frames,
+             C is 3 channels (RGB), H is height, and W is width.
+-            Values must be uint8 in the range ``[0, 255]``.
++            Values must be uint8 in the range ``[0, 255]``. On ROCm, float32
++            coded RGB in ``[0, 1]`` is accepted with explicit ``pixel_format="p010le"``
++            and ``codec="hevc_vaapi"`` or ``"av1_vaapi"``. Float values are not
++            interpreted as linear light; choose colour/transfer tags explicitly.
+             The tensor can be on CPU or CUDA. The device of the tensor
+             determines which encoder is used (CPU or GPU). For AMD VAAPI/HIP
+             encoding, choose an explicit codec such as ``h264_vaapi`` and set
+@@ -39,8 +42,9 @@ class VideoEncoder:
+             raise ValueError(f"Expected frames to be a Tensor, got {type(frames) = }.")
+         if frames.ndim != 4:
+             raise ValueError(f"Expected 4D frames, got {frames.shape = }.")
+-        if frames.dtype != torch.uint8:
+-            raise ValueError(f"Expected uint8 frames, got {frames.dtype = }.")
++        high_precision = frames.dtype == torch.float32 and frames.is_cuda and torch.version.hip is not None
++        if frames.dtype != torch.uint8 and not high_precision:
++            raise ValueError(f"Expected uint8 frames or normalized float32 ROCm frames, got {frames.dtype = }.")
+         if frame_rate <= 0:
+             raise ValueError(f"{frame_rate = } must be > 0.")
+ 
+@@ -56,6 +60,9 @@ class VideoEncoder:
+         preset: str | int | None = None,
+         extra_options: dict[str, Any] | None = None,
+     ) -> dict:
++        if self._frames.dtype == torch.float32 and (pixel_format != "p010le" or
++                                                    codec not in ("hevc_vaapi", "av1_vaapi")):
++            raise ValueError("float32 ROCm frames require explicit p010le and hevc_vaapi or av1_vaapi")
+         preset = str(preset) if isinstance(preset, int) else preset
+         return dict(
+             height=self._frames.shape[2],
+@@ -91,7 +98,9 @@ class VideoEncoder:
+                 See :ref:`codec_selection` for details.
+             pixel_format (str, optional): The pixel format for encoding (e.g.,
+                 "yuv420p", "yuv444p"). If not specified, uses codec's default format.
+-                For VAAPI/HIP, use ``None`` or ``"nv12"``. For NVIDIA CUDA,
++                For VAAPI/HIP uint8 input, use ``None`` or ``"nv12"``; normalized
++                float32 input requires explicit ``"p010le"`` and HEVC/AV1.
++                For NVIDIA CUDA,
+                 leave this as ``None``.
+                 See :ref:`pixel_format` for details.
+             crf (int or float, optional): Constant Rate Factor for encoding quality. Lower values
+@@ -141,7 +150,9 @@ class VideoEncoder:
+                 See :ref:`codec_selection` for details.
+             pixel_format (str, optional): The pixel format to encode frames into (e.g.,
+                 "yuv420p", "yuv444p"). If not specified, uses codec's default format.
+-                For VAAPI/HIP, use ``None`` or ``"nv12"``. For NVIDIA CUDA,
++                For VAAPI/HIP uint8 input, use ``None`` or ``"nv12"``; normalized
++                float32 input requires explicit ``"p010le"`` and HEVC/AV1.
++                For NVIDIA CUDA,
+                 leave this as ``None``.
+                 See :ref:`pixel_format` for details.
+             crf (int or float, optional): Constant Rate Factor for encoding quality. Lower values
+@@ -202,7 +213,9 @@ class VideoEncoder:
+                 See :ref:`codec_selection` for details.
+             pixel_format (str, optional): The pixel format for encoding (e.g.,
+                 "yuv420p", "yuv444p"). If not specified, uses codec's default format.
+-                For VAAPI/HIP, use ``None`` or ``"nv12"``. For NVIDIA CUDA,
++                For VAAPI/HIP uint8 input, use ``None`` or ``"nv12"``; normalized
++                float32 input requires explicit ``"p010le"`` and HEVC/AV1.
++                For NVIDIA CUDA,
+                 leave this as ``None``.
+                 See :ref:`pixel_format` for details.
+             crf (int or float, optional): Constant Rate Factor for encoding quality. Lower values
+diff --git a/test/test_vaapi_hip_encoding.py b/test/test_vaapi_hip_encoding.py
+index 3d89d74..9fb35c5 100644
+--- a/test/test_vaapi_hip_encoding.py
++++ b/test/test_vaapi_hip_encoding.py
+@@ -87,7 +87,7 @@ def test_odd_encoder_dimensions_rejected(width, height):
+ 
+ 
+ def test_invalid_pixel_format():
+-    with pytest.raises(RuntimeError, match="NV12 only"):
++    with pytest.raises(RuntimeError, match="nv12 or explicit p010le"):
+         VideoEncoder(frames(1), frame_rate=24).to_tensor(
+             "matroska", codec="h264_vaapi", pixel_format="yuv444p")
+ 
+diff --git a/test/test_vaapi_hip_p010_encoding.py b/test/test_vaapi_hip_p010_encoding.py
+new file mode 100644
+index 0000000..308cc44
+--- /dev/null
++++ b/test/test_vaapi_hip_p010_encoding.py
+@@ -0,0 +1,212 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""Explicit float RGB -> P010 hardware encoding; independent decoded YUV oracle."""
++import gc
++import io
++import json
++import math
++import os
++import subprocess
++
++import pytest
++import torch
++from torchcodec.encoders import Encoder, VideoEncoder
++
++pytestmark = pytest.mark.skipif(not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test")
++DEVICE = os.environ.get("TORCHCODEC_HIP_TEST_DEVICE", "cuda:0")
++
++
++def frames(count=5, height=128, width=1024, colour=False):
++    x = torch.linspace(0, 1, width)[None, :].expand(height, width)
++    y = torch.linspace(0, 1, height)[:, None].expand(height, width)
++    image = torch.stack((x, y, (x + y) / 2)) if colour else x.expand(3, -1, -1)
++    ret = image[None].expand(count, -1, -1, -1).clone().to(DEVICE)
++    return ret
++
++
++def probe(path):
++    output = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_frames", "-of", "json", str(path)],
++                            check=True, capture_output=True).stdout
++    ret = json.loads(output)
++    return ret
++
++
++def raw_planes(path, height, width):
++    output = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-pix_fmt", "yuv420p10le",
++                             "-f", "rawvideo", "-"], check=True, capture_output=True).stdout
++    data = torch.frombuffer(bytearray(output), dtype=torch.uint16).to(torch.float64)
++    data = data.reshape(-1, height * width * 3 // 2)
++    y = data[:, :height * width].reshape(-1, height, width)
++    u = data[:, height * width:height * width * 5 // 4].reshape(-1, height // 2, width // 2)
++    v = data[:, height * width * 5 // 4:].reshape_as(u)
++    ret = (y, u, v)
++    return ret
++
++
++def reference_yuv(rgb, matrix, full):
++    rgb = rgb.cpu().double()
++    kr, kb = {"bt709": (0.2126, 0.0722), "smpte170m": (0.299, 0.114),
++              "bt2020nc": (0.2627, 0.0593)}[matrix]
++    y = kr * rgb[:, 0] + (1 - kr - kb) * rgb[:, 1] + kb * rgb[:, 2]
++    u = (rgb[:, 2] - y) / (2 * (1 - kb))
++    v = (rgb[:, 0] - y) / (2 * (1 - kr))
++    # Average before quantization, independently of the GPU matrix/kernel.
++    u = u.reshape(len(u), u.shape[1] // 2, 2, u.shape[2] // 2, 2).mean((2, 4))
++    v = v.reshape_as(rgb[:, 0].reshape(len(v), v.shape[1] // 2, 2, v.shape[2] // 2, 2)).mean((2, 4))
++    ret = ((y * (1023 if full else 876) + (0 if full else 64)).round().clamp(0, 1023),
++           (u * (1023 if full else 896) + 512).round().clamp(0, 1023),
++           (v * (1023 if full else 896) + 512).round().clamp(0, 1023))
++    return ret
++
++
++@pytest.mark.parametrize("matrix", ["bt709", "smpte170m", "bt2020nc"])
++@pytest.mark.parametrize("full", [False, True])
++@pytest.mark.parametrize("colour", [False, True])
++def test_hevc_ten_bit_precision_and_colour(tmp_path, matrix, full, colour):
++    source = frames(colour=colour)
++    path = tmp_path / "ten-bit.mkv"
++    VideoEncoder(source, frame_rate=30000/1001).to_file(
++        path, codec="hevc_vaapi", pixel_format="p010le",
++        extra_options={"qp": "0", "colorspace": matrix, "color_range": "pc" if full else "tv"})
++    info = probe(path)
++    stream = info["streams"][0]
++    assert stream["pix_fmt"] == "yuv420p10le" and stream["profile"] == "Main 10"
++    assert stream["width"] == 1024 and stream["height"] == 128
++    assert stream["color_space"] == matrix and stream["color_range"] == ("pc" if full else "tv")
++    assert len(info["frames"]) == len(source)
++    for i, frame in enumerate(info["frames"]):
++        assert abs(float(frame["best_effort_timestamp_time"]) - i * 1001/30000) < 0.0011
++    decoded = raw_planes(path, 128, 1024)
++    expected = reference_yuv(source, matrix, full)
++    for a, b in zip(decoded, expected):
++        mse = (a - b).square().mean().item()
++        assert mse == 0 or 10 * math.log10(1023**2 / mse) > 42
++    if not colour:
++        assert decoded[0][0].unique().numel() > 700
++        assert (decoded[1] - 512).abs().max() <= 2
++        assert (decoded[2] - 512).abs().max() <= 2
++
++
++def test_av1_ten_bit(tmp_path):
++    if "MI210" in torch.cuda.get_device_name(DEVICE):
++        pytest.skip("MI210 does not expose AV1 hardware encoding")
++    path = tmp_path / "av1.mkv"
++    VideoEncoder(frames(width=256), frame_rate=24).to_file(
++        path, codec="av1_vaapi", pixel_format="p010le", extra_options={"qp": "12"})
++    stream = probe(path)["streams"][0]
++    assert stream["codec_name"] == "av1" and stream["pix_fmt"] == "yuv420p10le"
++    assert stream["width"] == 256 and stream["height"] == 128
++
++
++def test_streaming_noncontiguous_current_stream_and_lifetime(tmp_path):
++    initial = torch.cuda.current_device()
++    stream = torch.cuda.Stream(device=DEVICE)
++    path = tmp_path / "stream.mkv"
++    with torch.cuda.stream(stream):
++        source = frames(48, width=512)[:, :, :, ::2]
++        assert not source.is_contiguous()
++        encoder = Encoder()
++        video = encoder.add_video(height=128, width=256, frame_rate=24, device=DEVICE,
++                                  codec="hevc_vaapi", pixel_format="p010le", extra_options={"qp": "12"})
++        with encoder.open_file(path):
++            video.add_frames(source[:0])
++            video.add_frames(source[:1])
++            video.add_frames(source[1:17])
++            video.add_frames(source[17:])
++        del encoder, video, source
++    gc.collect()
++    assert torch.cuda.current_device() == initial
++    assert len(probe(path)["frames"]) == 48
++
++
++@pytest.mark.parametrize("value", [float("nan"), float("inf"), -0.0001, 1.0001])
++def test_invalid_normalized_input_rejected(value):
++    source = frames(1, width=256)
++    source[0, 2, -1, -1] = value
++    with pytest.raises(RuntimeError, match="finite float32 values"):
++        VideoEncoder(source, frame_rate=24).to_tensor("matroska", codec="hevc_vaapi", pixel_format="p010le")
++
++
++@pytest.mark.parametrize("codec,pixel_format", [("hevc_vaapi", None), ("hevc_vaapi", "nv12"),
++                                              ("h264_vaapi", "p010le"), (None, "p010le")])
++def test_float_requires_explicit_ten_bit_format(codec, pixel_format):
++    with pytest.raises(ValueError, match="require explicit p010le"):
++        VideoEncoder(frames(1, width=256), frame_rate=24).to_tensor(
++            "matroska", codec=codec, pixel_format=pixel_format)
++
++
++@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.float64])
++def test_streaming_rejects_wrong_p010_dtype(dtype):
++    encoder = Encoder()
++    video = encoder.add_video(height=128, width=256, frame_rate=24, device=DEVICE,
++                              codec="hevc_vaapi", pixel_format="p010le")
++    with encoder.open_file_like(io.BytesIO(), format="matroska"):
++        with pytest.raises(RuntimeError, match="float32 dtype for explicit P010"):
++            video.add_frames(frames(1, width=256).to(dtype))
++
++
++def test_h264_p010_rejected():
++    encoder = Encoder()
++    encoder.add_video(height=128, width=256, frame_rate=24, device=DEVICE,
++                      codec="h264_vaapi", pixel_format="p010le")
++    with pytest.raises(RuntimeError, match="requires HEVC or AV1"):
++        with encoder.open_file_like(io.BytesIO(), format="matroska"):
++            pass
++
++
++def test_p010_device_mismatch():
++    encoder = Encoder()
++    video = encoder.add_video(height=128, width=256, frame_rate=24, device=DEVICE,
++                              codec="hevc_vaapi", pixel_format="p010le")
++    other = "cuda:1" if DEVICE == "cuda:0" else "cuda:0"
++    with encoder.open_file_like(io.BytesIO(), format="matroska"):
++        with pytest.raises(RuntimeError, match="same device"):
++            video.add_frames(frames(1, width=256).to(other))
++
++
++@pytest.mark.parametrize("matrix", ["bt2020c", "fcc"])
++def test_unsupported_p010_colour_matrix_rejected(matrix):
++    with pytest.raises(RuntimeError, match="non-constant-luminance matrix"):
++        VideoEncoder(frames(1, width=256), frame_rate=24).to_tensor(
++            "matroska", codec="hevc_vaapi", pixel_format="p010le", extra_options={"colorspace": matrix})
++
++
++@pytest.mark.parametrize("transfer", ["smpte2084", "arib-std-b67"])
++def test_explicit_hdr_transfer_tags_preserved(tmp_path, transfer):
++    path = tmp_path / "tagged.mkv"
++    VideoEncoder(frames(width=256), frame_rate=24).to_file(
++        path, codec="hevc_vaapi", pixel_format="p010le",
++        extra_options={"colorspace": "bt2020nc", "color_primaries": "bt2020", "color_trc": transfer})
++    info = probe(path)
++    assert info["streams"][0]["color_transfer"] == transfer
++    assert info["streams"][0]["color_primaries"] == "bt2020"
++    assert info["streams"][0]["color_space"] == "bt2020nc"
++    assert not any("Mastering display" in data.get("side_data_type", "") for frame in info["frames"]
++                   for data in frame.get("side_data_list", []))
++
++
++@pytest.mark.parametrize("width,height", [(257, 128), (256, 129), (257, 129)])
++def test_odd_p010_encoder_dimensions_rejected(width, height):
++    with pytest.raises(RuntimeError, match="positive even width and height"):
++        VideoEncoder(frames(1, height=height, width=width), frame_rate=24).to_tensor(
++            "matroska", codec="hevc_vaapi", pixel_format="p010le")
++
++
++def test_p010_repeated_sessions_release_file_descriptors():
++    source = frames(2, width=256)
++    # Warm caches before accounting for descriptors owned by unrelated libraries.
++    VideoEncoder(source, frame_rate=24).to_tensor("matroska", codec="hevc_vaapi", pixel_format="p010le")
++    gc.collect()
++    before = len(os.listdir("/proc/self/fd"))
++    for index in range(16):
++        if index % 2:
++            invalid = source.clone()
++            invalid[0, 0, 0, 0] = float("nan")
++            with pytest.raises(RuntimeError, match="finite float32 values"):
++                VideoEncoder(invalid, frame_rate=24).to_tensor(
++                    "matroska", codec="hevc_vaapi", pixel_format="p010le")
++        else:
++            VideoEncoder(source, frame_rate=24).to_tensor("matroska", codec="hevc_vaapi", pixel_format="p010le")
++    gc.collect()
++    assert len(os.listdir("/proc/self/fd")) <= before + 2
+diff --git a/tools/vaapi/README.md b/tools/vaapi/README.md
+index d932424..76037f9 100644
+--- a/tools/vaapi/README.md
++++ b/tools/vaapi/README.md
+@@ -525,3 +525,43 @@ References: ITU-R BT.2100-3 Tables4/5 and Note5f; Khronos DataFormat1.4 sections
+ 13.5/13.6 describe the transfer formulas. Inputs are bounded normalized RGB;
+ extended production headroom, negative PLUGE, nonzero HLG display black, dynamic
+ HDR and perceptual gamut/tone-mapping alternatives remain unsupported.
++
++
++### Explicit float RGB tensor encoding to P010
++
++```python
++# frames: ROCm float32 (N, 3, H, W), finite coded RGB in [0, 1].
++VideoEncoder(frames, frame_rate=24).to_file(
++    "ten-bit.mkv", codec="hevc_vaapi", pixel_format="p010le",
++    extra_options={"qp": "18", "colorspace": "bt709", "color_range": "tv"},
++)
++```
++
++The same explicit format is supported by Encoder.add_video for streaming batches.
++Choose hevc_vaapi on both tested GPUs; av1_vaapi is also available on W7900, but
++not on the tested MI210. Existing uint8/NV12 H264/HEVC/AV1 behavior is retained.
++Do not pass float16, float64, integer ten-bit code words or linear-light nits.
++Use an explicit transfer operation before encoding if conversion is required.
++
++The existing RGB-to-YUV kernel now shares the two paths: normalized float32 is
++converted directly to ten-bit YUV, then quantized once and shifted into P010.
++Chroma uses the existing 2x2 box average. Surface pixels remain on the selected
++GPU. A four-byte input-validity flag is read on the CPU before VAAPI submission;
++this uses the existing stream-completion boundary and rejects NaN, Inf or values
++outside [0, 1]. It is not a host pixel transfer or an asynchronous pipeline.
++Default tags are SDR BT709/limited, as for uint8. Explicit full/limited BT601,
++BT709 and BT2020 NCL matrices are supported; constant-luminance BT2020 is rejected.
++Colour tags describe the already-coded RGB input and must match its provenance.
++Explicit PQ/HLG and BT2020 tags can describe HDR-coded input; this tensor API does
++not invent mastering-display/content-light metadata from pixels. Use direct P010
++transcoding to preserve existing static HDR metadata. No automatic HDR inference.
++
++Current HEVC/AV1 width-multiple-64 and height-multiple-16 guards still apply, as do
++hardware codec minimum dimensions. On this stack HEVC rejects 128-pixel width at
++encoder initialization; positive tests use supported widths of 256 and above.
++No automatic padding or display-crop fix is introduced by this tensor change.
++
++Independent raw YUV references and actual Main10/AV1 decoding verify precision,
++colour/range, fractional timestamps, layout, batches, current streams and invalid
++inputs in test/test_vaapi_hip_p010_encoding.py. Keep this change separate from
++patch0005, which records the preceding tested P010 decode/HDR checkpoint.
