@@ -111,3 +111,25 @@ resource cleanup are checked. Existing format and encoder size limits remain.
 173 GPU0 cases, 172 GPU1 cases and 10 selected CPU cases pass, with one unsupported
 AV1 skip. Exact results, whole-pipeline benchmarks and tested wheel: res_4.
 All four mail patches apply together on nightly 5d9dc35; runtime uses 31c3b0b.
+
+
+Fifth patch: 0005-add-p010-and-explicit-hdr-operations.patch
+
+Adds P010 DMA-BUF/HIP import, normalized float32 RGB decode, 16-bit plane resize,
+and direct 10-bit HEVC/SDR AV1 transcode. Preserves PQ/HLG and static HDR10 metadata
+for HEVC. Rejects unsupported dynamic HDR rather than silently losing metadata.
+Adds explicit transforms.hdr_to_linear and hdr_to_sdr tensor operations; these
+require transfer/primaries/peak choices and never run automatically in decoding.
+The documented tone mapper uses extended Reinhard luminance mapping and gamut
+clipping into BT709. Bounded coded RGB only; no production headroom or negative
+values. Standalone tensor encoding remains uint8/NV12 at this checkpoint.
+
+Runtime validation: 218 GPU0 cases, 216 GPU1 cases with two unsupported AV1 skips,
+10 CPU regressions, 58 HDR tensor cases and 72 independent native plane cases pass.
+72 new decode-to-float32 measurements are retained under torchcodec_formats_dev/work,
+with logs, input hashes, commands and independent reference tests. res_1 through
+res_4 remain sealed and unchanged. This checkpoint is not a sealed res_5 archive.
+All five patches reproduce current tested source byte-for-byte on base 31c3b0b.
+Native builds cover six FFmpeg variants; runtime validation uses FFmpeg 6.1.1.
+Enable ENABLE_VAAPI=ON and ENABLE_VAAPI_HIP=ON to build these optional backends;
+this checkout's default nightly configuration does not enable them automatically.

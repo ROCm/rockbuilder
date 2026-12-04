@@ -1,0 +1,1464 @@
+From 6775931566827f7c274b36b75ecad95becd79080 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Thu, 3 Dec 2026 20:45:47 -0800
+Subject: [PATCH] Add P010 precision and explicit HDR operations
+
+- Import P010 VAAPI planes into HIP with byte-pitch,
+  alignment, object-bound and modifier validation.
+  Reuse shared colour conversion and resize kernels
+  for normalized float32 RGB and 16-bit storage.
+- Support all odd/even source dimension combinations
+  without relaxing existing uint8 colour tolerances.
+  Preserve ten-bit precision and P010 low-bit zeros.
+- Forward or resize P010 into HEVC and SDR AV1 using
+  the shared decoder display. Preserve PQ/HLG tags
+  and static HDR10 metadata for P010 HEVC. Reject
+  unsupported dynamic HDR and H264 ten-bit input.
+- Add explicit BT2020 PQ/HLG tensor interpretation
+  and HDR-to-SDR rendering with named peaks, an
+  extended Reinhard luminance curve, BT709 output
+  and explicit gamut clipping. Keep pixels on GPU.
+  Never infer or silently apply tone mapping.
+- Document bounded coded RGB, unsupported production
+  headroom, negative values and dynamic HDR. Tensor
+  encoding remains uint8/NV12 in this checkpoint;
+  high-precision tensor encoding follows separately.
+- Build all six FFmpeg variants for gfx1100/gfx90a.
+  Runtime FFmpeg 6.1.1 passes 218 GPU0 cases and 216
+  GPU1 cases with two unsupported AV1 skips, plus
+  ten CPU regressions and 58 HDR operation cases.
+  Independent plane checks pass 72 cases. Save 72
+  decode-to-float32 timings and input provenance.
+- Tests use lossless VP9 Profile2 fixtures, physical
+  transfer-function anchors, independent colour and
+  resize references, seeking, batches, streams,
+  lifetime checks and exact static metadata checks.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ src/torchcodec/_core/GpuResize.h              |   7 +
+ src/torchcodec/_core/GpuResize.hip            |  33 ++-
+ src/torchcodec/_core/Transcode.cpp            |  16 +-
+ .../_core/VaapiHipDeviceInterface.cpp         | 134 +++++++---
+ .../_core/VaapiHipDeviceInterface.h           |   2 +-
+ src/torchcodec/_core/color_conversion.cu      |  84 ++++--
+ src/torchcodec/_core/color_conversion.h       |  13 +
+ src/torchcodec/encoders/_transcode.py         |  11 +-
+ src/torchcodec/transforms/__init__.py         |   2 +
+ src/torchcodec/transforms/_hdr.py             | 114 ++++++++
+ test/test_hdr_tensor_ops.py                   | 169 ++++++++++++
+ test/test_vaapi_hip.py                        |  18 +-
+ test/test_vaapi_hip_formats.py                | 253 ++++++++++++++++++
+ test/test_vaapi_hip_transcode.py              |   4 +-
+ tools/vaapi/README.md                         | 127 +++++++++
+ 15 files changed, 901 insertions(+), 86 deletions(-)
+ create mode 100644 src/torchcodec/transforms/_hdr.py
+ create mode 100644 test/test_hdr_tensor_ops.py
+ create mode 100644 test/test_vaapi_hip_formats.py
+
+diff --git a/src/torchcodec/_core/GpuResize.h b/src/torchcodec/_core/GpuResize.h
+index 9d81f04..b81f42f 100644
+--- a/src/torchcodec/_core/GpuResize.h
++++ b/src/torchcodec/_core/GpuResize.h
+@@ -14,4 +14,11 @@ void launch_resize_uint8(
+     const uint8_t* input, uint8_t* output, float* scratch,
+     int source_width, int source_height, int output_width, int output_height,
+     int channels, int64_t input_pitch, int64_t output_pitch, hipStream_t stream);
++// Same operation with 16-bit RGB staging, preserving high-depth conversion precision.
++// bit_shift=0 retains RGB16 precision; bit_shift=6 quantizes P010 output to valid
++// 10-bit samples in the high bits. Input/output pitches remain byte strides.
++void launch_resize_uint16(
++    const uint16_t* input, uint16_t* output, float* scratch,
++    int source_width, int source_height, int output_width, int output_height,
++    int channels, int64_t input_pitch, int64_t output_pitch, hipStream_t stream, int bit_shift = 0);
+ } // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/GpuResize.hip b/src/torchcodec/_core/GpuResize.hip
+index df30320..fc2360d 100644
+--- a/src/torchcodec/_core/GpuResize.hip
++++ b/src/torchcodec/_core/GpuResize.hip
+@@ -17,7 +17,8 @@ __device__ void filter_bounds(int index, int source, int destination,
+   last = min(source, int(center + support + 0.5f));
+ }
+ 
+-__global__ void resize_horizontal(const uint8_t* input, float* scratch,
++template <typename T>
++__global__ void resize_horizontal(const T* input, float* scratch,
+     int source_width, int source_height, int output_width, int channels, int64_t input_pitch) {
+   int64_t component = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+   int row = blockIdx.y * blockDim.y + threadIdx.y;
+@@ -33,14 +34,17 @@ __global__ void resize_horizontal(const uint8_t* input, float* scratch,
+   float sum = 0.0f;
+   for (int sample = first; sample < last; ++sample) {
+     float weight = fmaxf(0.0f, 1.0f - fabsf((sample + 0.5f - center) / support));
+-    value += weight * input[int64_t(row) * input_pitch + int64_t(sample) * channels + channel];
++    const auto* line = reinterpret_cast<const T*>(reinterpret_cast<const uint8_t*>(input) +
++        int64_t(row) * input_pitch);
++    value += weight * line[int64_t(sample) * channels + channel];
+     sum += weight;
+   }
+   scratch[int64_t(row) * output_width * channels + component] = value / sum;
+ }
+ 
+-__global__ void resize_vertical(const float* scratch, uint8_t* output,
+-    int source_height, int output_width, int output_height, int channels, int64_t output_pitch) {
++template <typename T>
++__global__ void resize_vertical(const float* scratch, T* output,
++    int source_height, int output_width, int output_height, int channels, int64_t output_pitch, int bit_shift) {
+   int64_t component = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+   int row = blockIdx.y * blockDim.y + threadIdx.y;
+   if (component >= int64_t(output_width) * channels || row >= output_height) {
+@@ -56,8 +60,11 @@ __global__ void resize_vertical(const float* scratch, uint8_t* output,
+     value += weight * scratch[int64_t(sample) * output_width * channels + component];
+     sum += weight;
+   }
+-  output[int64_t(row) * output_pitch + component] =
+-      static_cast<uint8_t>(fminf(255.0f, fmaxf(0.0f, floorf(value / sum + 0.5f))));
++  auto* line = reinterpret_cast<T*>(reinterpret_cast<uint8_t*>(output) + int64_t(row) * output_pitch);
++  constexpr unsigned maximum = sizeof(T) == 1 ? 255 : 65535;
++  float step = float(1u << bit_shift);
++  float quantized = floorf(value / sum / step + 0.5f);
++  line[component] = static_cast<T>(fminf(float(maximum >> bit_shift), fmaxf(0.0f, quantized)) * step);
+ }
+ 
+ } // namespace
+@@ -72,6 +79,18 @@ void launch_resize_uint8(const uint8_t* input, uint8_t* output, float* scratch,
+   resize_horizontal<<<horizontal_grid, block, 0, stream>>>(input, scratch,
+       source_width, source_height, output_width, channels, input_pitch);
+   resize_vertical<<<vertical_grid, block, 0, stream>>>(scratch, output,
+-      source_height, output_width, output_height, channels, output_pitch);
++      source_height, output_width, output_height, channels, output_pitch, 0);
++}
++void launch_resize_uint16(const uint16_t* input, uint16_t* output, float* scratch,
++    int source_width, int source_height, int output_width, int output_height,
++    int channels, int64_t input_pitch, int64_t output_pitch, hipStream_t stream, int bit_shift) {
++  dim3 block(32, 8);
++  dim3 horizontal_grid((int64_t(output_width) * channels + block.x - 1) / block.x,
++      (source_height + block.y - 1) / block.y);
++  dim3 vertical_grid(horizontal_grid.x, (output_height + block.y - 1) / block.y);
++  resize_horizontal<<<horizontal_grid, block, 0, stream>>>(input, scratch,
++      source_width, source_height, output_width, channels, input_pitch);
++  resize_vertical<<<vertical_grid, block, 0, stream>>>(scratch, output,
++      source_height, output_width, output_height, channels, output_pitch, bit_shift);
+ }
+ } // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/Transcode.cpp b/src/torchcodec/_core/Transcode.cpp
+index 5a72cc1..129f82f 100644
+--- a/src/torchcodec/_core/Transcode.cpp
++++ b/src/torchcodec/_core/Transcode.cpp
+@@ -77,7 +77,8 @@ TranscodeResult transcode_video(
+     STD_TORCH_CHECK(frame->format == AV_PIX_FMT_VAAPI && frame->hw_frames_ctx,
+                     "Direct transcoding requires hardware-decoded VAAPI frames");
+     auto* pool = reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
+-    STD_TORCH_CHECK(pool->sw_format == AV_PIX_FMT_NV12, "Direct transcoding supports NV12 only");
++    STD_TORCH_CHECK(pool->sw_format == AV_PIX_FMT_NV12 || pool->sw_format == AV_PIX_FMT_P010LE,
++                    "Direct transcoding requires NV12 or P010");
+     STD_TORCH_CHECK(frame->width > 0 && frame->width <= INT_MAX / 3 &&
+                     frame->height > 0 && frame->height <= INT_MAX / 3,
+                     "Unsupported input frame dimensions");
+@@ -93,8 +94,17 @@ TranscodeResult transcode_video(
+     STD_TORCH_CHECK(frame->sample_aspect_ratio.num == 0 ||
+                     frame->sample_aspect_ratio.num == frame->sample_aspect_ratio.den,
+                     "Direct transcoding requires square pixels");
+-    STD_TORCH_CHECK(frame->color_trc != AVCOL_TRC_SMPTE2084 && frame->color_trc != AVCOL_TRC_ARIB_STD_B67,
+-                    "Direct transcoding does not yet support HDR");
++    bool hdr = frame->color_trc == AVCOL_TRC_SMPTE2084 || frame->color_trc == AVCOL_TRC_ARIB_STD_B67;
++    STD_TORCH_CHECK(!hdr || (pool->sw_format == AV_PIX_FMT_P010LE && codec == "hevc_vaapi" &&
++                    frame->color_primaries == AVCOL_PRI_BT2020 && frame->colorspace == AVCOL_SPC_BT2020_NCL),
++                    "HDR preservation currently requires P010 BT2020 nonconstant-luminance and HEVC");
++    for (int i = 0; i < frame->nb_side_data; ++i) {
++      const char* name = av_frame_side_data_name(frame->side_data[i]->type);
++      std::string description = name ? name : "";
++      STD_TORCH_CHECK(description.find("Dynamic Metadata") == std::string::npos &&
++                      description.find("Dolby Vision") == std::string::npos,
++                      "Dynamic HDR metadata preservation is not supported");
++    }
+     int64_t pts = get_pts_or_dts(*frame);
+     STD_TORCH_CHECK(pts != AV_NOPTS_VALUE, "Direct transcoding requires frame timestamps");
+     if (output_stream < 0) {
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+index be75038..36a4904 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+@@ -197,8 +197,11 @@ struct MappedPlanes {
+   std::array<int, 2> pitches;
+ };
+ 
+-MappedPlanes map_nv12_surface(const AVFrame& frame, SurfaceCache& surfaces, bool writable) {
++MappedPlanes map_semiplanar_surface(const AVFrame& frame, SurfaceCache& surfaces, bool writable) {
+   auto* pool = reinterpret_cast<AVHWFramesContext*>(frame.hw_frames_ctx->data);
++  bool wide = pool->sw_format == AV_PIX_FMT_P010LE;
++  STD_TORCH_CHECK(wide || pool->sw_format == AV_PIX_FMT_NV12, "Unsupported VAAPI semiplanar format");
++  unsigned sample_bytes = wide ? 2 : 1;
+   auto* vaapi = static_cast<AVVAAPIDeviceContext*>(pool->device_ctx->hwctx);
+   VASurfaceID id = static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(frame.data[3]));
+   VAStatus status = vaSyncSurface(vaapi->display, id);
+@@ -220,8 +223,8 @@ MappedPlanes map_nv12_surface(const AVFrame& frame, SurfaceCache& surfaces, bool
+     surface->exported = true;
+     const auto& desc = surface->descriptor;
+     STD_TORCH_CHECK(desc.num_objects > 0 && desc.num_objects <= 4 && desc.num_layers == 2 &&
+-                    desc.fourcc == VA_FOURCC_NV12 && desc.width >= unsigned(frame.width) &&
+-                    desc.height >= unsigned(frame.height), "Unsupported VAAPI NV12 export descriptor");
++                    desc.fourcc == (wide ? VA_FOURCC_P010 : VA_FOURCC_NV12) && desc.width >= unsigned(frame.width) &&
++                    desc.height >= unsigned(frame.height), "Unsupported VAAPI semiplanar export descriptor");
+     for (unsigned i = 0; i < desc.num_objects; ++i) {
+       STD_TORCH_CHECK(desc.objects[i].drm_format_modifier == 0, "vaapi_hip requires linear surfaces");
+       hipExternalMemoryHandleDesc handle{};
+@@ -242,11 +245,16 @@ MappedPlanes map_nv12_surface(const AVFrame& frame, SurfaceCache& surfaces, bool
+     const auto& layer = surface.descriptor.layers[plane];
+     STD_TORCH_CHECK(layer.num_planes == 1 && layer.object_index[0] < surface.descriptor.num_objects,
+                     "Unsupported VAAPI plane layout");
+-    STD_TORCH_CHECK(layer.drm_format == (plane == 0 ? DRM_FORMAT_R8 : DRM_FORMAT_GR88),
++    uint32_t expected_format = wide ? (plane == 0 ? DRM_FORMAT_R16 : DRM_FORMAT_GR1616) :
++        (plane == 0 ? DRM_FORMAT_R8 : DRM_FORMAT_GR88);
++    STD_TORCH_CHECK(layer.drm_format == expected_format,
+                     "Unexpected VAAPI plane format");
+     unsigned index = layer.object_index[0];
+     uint64_t width = plane == 0 ? frame.width : ((uint64_t(frame.width) + 1) / 2) * 2;
++    width *= sample_bytes;
+     uint64_t height = plane == 0 ? frame.height : (uint64_t(frame.height) + 1) / 2;
++    STD_TORCH_CHECK(layer.offset[0] % sample_bytes == 0 && layer.pitch[0] % sample_bytes == 0,
++                    "Unaligned VAAPI sample storage");
+     uint64_t end = uint64_t(layer.offset[0]) + (height - 1) * layer.pitch[0] + width;
+     STD_TORCH_CHECK(width <= layer.pitch[0] && layer.pitch[0] <= INT_MAX &&
+                     end <= surface.descriptor.objects[index].size,
+@@ -270,6 +278,8 @@ struct VaapiHipDeviceInterface::Impl {
+   CachedColorMatrix matrix;
+   ChromaFilters chroma;
+   std::vector<FrameDims> resize_dims;
++  OutputDtype output_dtype = OutputDtype::UINT8;
++  AVPixelFormat encoder_sw_format = AV_PIX_FMT_NV12;
+ };
+ 
+ VaapiHipDeviceInterface::VaapiHipDeviceInterface(const StableDevice& device)
+@@ -316,14 +326,14 @@ void VaapiHipDeviceInterface::initialize_color_conversion(
+     const VideoStreamOptions& options,
+     const std::vector<std::unique_ptr<Transform>>& transforms,
+     const std::optional<FrameDims>& resized_output_dims) {
+-  STD_TORCH_CHECK(options.output_dtype == OutputDtype::UINT8,
+-                  "vaapi_hip currently supports uint8 output only; use vaapi for other dtypes");
++  impl_->output_dtype = options.output_dtype;
+   impl_->resize_dims.clear();
+   for (const auto& transform : transforms) {
+     STD_TORCH_CHECK(transform->is_resize(),
+                     "vaapi_hip currently supports Resize transforms only; use vaapi for other transforms");
+     auto dims = transform->get_output_frame_dims();
+-    STD_TORCH_CHECK(dims && dims->width > 0 && dims->width <= INT_MAX / 3 && dims->height > 0,
++    int sample_bytes = impl_->output_dtype == OutputDtype::FLOAT32 ? 2 : 1;
++    STD_TORCH_CHECK(dims && dims->width > 0 && dims->width <= INT_MAX / (3 * sample_bytes) && dims->height > 0,
+                     "Invalid vaapi_hip resize dimensions");
+     impl_->resize_dims.push_back(*dims);
+   }
+@@ -337,27 +347,35 @@ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+   STD_TORCH_CHECK(frame.format == AV_PIX_FMT_VAAPI && frame.hw_frames_ctx,
+                   "vaapi_hip requires a hardware VAAPI frame");
+   auto* pool = reinterpret_cast<AVHWFramesContext*>(frame.hw_frames_ctx->data);
+-  STD_TORCH_CHECK(pool->sw_format == AV_PIX_FMT_NV12, "vaapi_hip currently supports NV12 video only");
+-  STD_TORCH_CHECK(frame.width > 0 && frame.width <= INT_MAX / 3 && frame.height > 0,
++  bool input16 = pool->sw_format == AV_PIX_FMT_P010LE;
++  bool output16 = impl_->output_dtype == OutputDtype::FLOAT32;
++  int sample_bytes = output16 ? 2 : 1;
++  STD_TORCH_CHECK(input16 || pool->sw_format == AV_PIX_FMT_NV12,
++                  "vaapi_hip supports NV12 or P010 video");
++  STD_TORCH_CHECK(!(input16 || output16) || frame.colorspace != AVCOL_SPC_BT2020_CL,
++                  "High-precision constant-luminance BT2020 conversion is not supported");
++  STD_TORCH_CHECK(frame.width > 0 && frame.width <= INT_MAX / (3 * sample_bytes) && frame.height > 0,
+                   "Invalid VAAPI frame dimensions");
+   STD_TORCH_CHECK(frame.crop_left == 0 && frame.crop_top == 0,
+                   "vaapi_hip does not yet support left/top decoder cropping");
+   StableDeviceGuard guard(impl_->device_index);
+-  auto mapped = map_nv12_surface(frame, impl_->surfaces, false);
++  auto mapped = map_semiplanar_surface(frame, impl_->surfaces, false);
+   auto& planes = mapped.data;
+   auto& pitches = mapped.pitches;
+   FrameDims final_dims = impl_->resize_dims.empty() ?
+       FrameDims(frame.height, frame.width) : impl_->resize_dims.back();
+   output.data = pre_allocated_output_tensor.has_value() ? pre_allocated_output_tensor.value() :
+-      allocate_empty_hwc_tensor(final_dims, device_, OutputDtype::UINT8);
++      allocate_empty_hwc_tensor(final_dims, device_, impl_->output_dtype);
+   auto sizes = output.data.sizes();
+   STD_TORCH_CHECK(sizes.size() == 3 && sizes[0] == final_dims.height && sizes[1] == final_dims.width &&
+                   sizes[2] == 3 &&
+-                  output.data.is_contiguous() && output.data.scalar_type() == kStableUInt8 &&
++                  output.data.is_contiguous() &&
++                  output.data.scalar_type() == (output16 ? kStableUInt16 : kStableUInt8) &&
+                   output.data.device().type() == kStableCUDA &&
+                   output.data.device().index() == impl_->device_index,
+-                  "vaapi_hip requires a contiguous HWC uint8 output tensor");
+-  maybe_update_color_matrix(impl_->matrix, frame.colorspace, frame.color_range, 8, 255.0f);
++                  "vaapi_hip requires contiguous HWC storage matching output dtype");
++  maybe_update_color_matrix(impl_->matrix, frame.colorspace, frame.color_range,
++      input16 ? 10 : 8, output16 ? 65535.0f : 255.0f);
+   void* native_stream = nullptr;
+   TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
+   auto stream = static_cast<hipStream_t>(native_stream);
+@@ -368,18 +386,25 @@ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+       [&](const FrameDims& dims) { return dims.width != frame.width || dims.height != frame.height; });
+   if (needs_resize) {
+     temporaries.push_back(allocate_empty_hwc_tensor(
+-        FrameDims(frame.height, frame.width), device_, OutputDtype::UINT8));
++        FrameDims(frame.height, frame.width), device_, impl_->output_dtype));
+   }
+   auto* rgb = static_cast<uint8_t*>(needs_resize ?
+       temporaries.back().mutable_data_ptr() : output.data.mutable_data_ptr());
+-  if (frame.height % 2) {
++  if (!input16 && frame.height % 2) {
+     impl_->chroma.initialize(frame.width, frame.height);
+-    launch_odd_height_nv12_to_rgb_kernel(planes[0], planes[1], rgb,
+-        frame.width, frame.height, pitches[0], pitches[1], impl_->chroma.vertical,
+-        impl_->chroma.horizontal, impl_->matrix.matrix, stream);
++    if (output16) {
++      launch_odd_height_nv12_to_rgb16_kernel(planes[0], planes[1], reinterpret_cast<uint16_t*>(rgb),
++          frame.width, frame.height, pitches[0], pitches[1], impl_->chroma.vertical,
++          impl_->chroma.horizontal, impl_->matrix.matrix, stream);
++    } else {
++      launch_odd_height_nv12_to_rgb_kernel(planes[0], planes[1], rgb,
++          frame.width, frame.height, pitches[0], pitches[1], impl_->chroma.vertical,
++          impl_->chroma.horizontal, impl_->matrix.matrix, stream);
++    }
+   } else {
+-    launch_nv12_to_rgb_kernel(planes[0], planes[1], rgb, frame.width, frame.height,
+-        pitches[0], pitches[1], frame.width * 3, impl_->matrix.matrix, stream);
++    launch_semiplanar_to_rgb_kernel(planes[0], planes[1], rgb, frame.width, frame.height,
++        pitches[0], pitches[1], frame.width * 3 * sample_bytes, input16, output16,
++        input16 ? 6 : 0, impl_->matrix.matrix, stream);
+   }
+   check_hip(hipGetLastError());
+   int current_width = frame.width;
+@@ -389,7 +414,7 @@ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+       const auto& dims = impl_->resize_dims[i];
+       bool last = i + 1 == impl_->resize_dims.size();
+       if (!last) {
+-        temporaries.push_back(allocate_empty_hwc_tensor(dims, device_, OutputDtype::UINT8));
++        temporaries.push_back(allocate_empty_hwc_tensor(dims, device_, impl_->output_dtype));
+       }
+       auto* destination = static_cast<uint8_t*>(last ?
+           output.data.mutable_data_ptr() : temporaries.back().mutable_data_ptr());
+@@ -398,8 +423,14 @@ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+       temporaries.push_back(torch::stable::empty(
+           {current_height, dims.width, 3}, kStableFloat32, std::nullopt, device_));
+       auto* scratch = static_cast<float*>(temporaries.back().mutable_data_ptr());
+-      launch_resize_uint8(rgb, destination, scratch, current_width, current_height,
+-          dims.width, dims.height, 3, int64_t(current_width) * 3, int64_t(dims.width) * 3, stream);
++      if (output16) {
++        launch_resize_uint16(reinterpret_cast<const uint16_t*>(rgb), reinterpret_cast<uint16_t*>(destination),
++            scratch, current_width, current_height, dims.width, dims.height, 3,
++            int64_t(current_width) * 6, int64_t(dims.width) * 6, stream);
++      } else {
++        launch_resize_uint8(rgb, destination, scratch, current_width, current_height,
++            dims.width, dims.height, 3, int64_t(current_width) * 3, int64_t(dims.width) * 3, stream);
++      }
+       check_hip(hipGetLastError());
+       rgb = destination;
+       current_width = dims.width;
+@@ -425,7 +456,7 @@ void VaapiHipDeviceInterface::setup_hardware_frame_context_for_encoding(AVCodecC
+   STD_TORCH_CHECK(context && context->hw_device_ctx, "Missing VAAPI encoder device context");
+   STD_TORCH_CHECK(context->width > 0 && context->width <= INT_MAX / 3 && context->height > 0 &&
+                   context->width % 2 == 0 && context->height % 2 == 0,
+-                  "vaapi_hip NV12 encoding requires positive even width and height");
++                  "vaapi_hip encoding requires positive even width and height");
+   // The tested Mesa/FFmpeg HEVC and AV1 paths expose rounded pool dimensions
+   // as decoded dimensions without the needed display crop. Reject partial
+   // surface blocks instead of silently returning a differently-sized video.
+@@ -438,7 +469,7 @@ void VaapiHipDeviceInterface::setup_hardware_frame_context_for_encoding(AVCodecC
+   STD_TORCH_CHECK(frames, "Cannot allocate VAAPI encoder frame context");
+   auto* pool = reinterpret_cast<AVHWFramesContext*>(frames->data);
+   pool->format = AV_PIX_FMT_VAAPI;
+-  pool->sw_format = AV_PIX_FMT_NV12;
++  pool->sw_format = impl_->encoder_sw_format;
+   pool->width = context->width;
+   pool->height = context->height;
+   auto* attributes = new (std::nothrow) LinearAttributes;
+@@ -453,7 +484,7 @@ void VaapiHipDeviceInterface::setup_hardware_frame_context_for_encoding(AVCodecC
+                   get_ffmpeg_error_string_from_error_code(error));
+   av_buffer_unref(&context->hw_frames_ctx);
+   context->hw_frames_ctx = frames.release();
+-  context->sw_pix_fmt = AV_PIX_FMT_NV12;
++  context->sw_pix_fmt = impl_->encoder_sw_format;
+   // Make the RGB->YUV matrix and encoded metadata agree. User codec options
+   // supplied to avcodec_open2 can override these defaults before frames arrive.
+   if (context->colorspace == AVCOL_SPC_UNSPECIFIED) {
+@@ -490,7 +521,7 @@ UniqueAVFrame VaapiHipDeviceInterface::convert_tensor_to_av_frame_for_encoding(
+   frame->color_range = context->color_range;
+   frame->color_primaries = context->color_primaries;
+   frame->color_trc = context->color_trc;
+-  auto mapped = map_nv12_surface(*frame, impl_->surfaces, true);
++  auto mapped = map_semiplanar_surface(*frame, impl_->surfaces, true);
+   STD_TORCH_CHECK(mapped.pitches[0] % 2 == 0 && mapped.pitches[1] % 2 == 0,
+                   "VAAPI encoder requires aligned NV12 plane pitches");
+   auto hwc = torch::stable::contiguous(stable_permute(tensor, {1, 2, 0}));
+@@ -513,7 +544,12 @@ void VaapiHipDeviceInterface::setup_hardware_frame_context_for_transcoding(
+   STD_TORCH_CHECK(frame.format == AV_PIX_FMT_VAAPI && frame.hw_frames_ctx,
+                   "Direct transcoding requires a VAAPI hardware frame");
+   auto* source_pool = reinterpret_cast<AVHWFramesContext*>(frame.hw_frames_ctx->data);
+-  STD_TORCH_CHECK(source_pool->sw_format == AV_PIX_FMT_NV12, "Direct transcoding supports NV12 only");
++  STD_TORCH_CHECK(source_pool->sw_format == AV_PIX_FMT_NV12 || source_pool->sw_format == AV_PIX_FMT_P010LE,
++                  "Direct transcoding requires NV12 or P010");
++  STD_TORCH_CHECK(source_pool->sw_format != AV_PIX_FMT_P010LE ||
++                  context->codec_id == AV_CODEC_ID_HEVC || context->codec_id == AV_CODEC_ID_AV1,
++                  "P010 transcoding requires a 10-bit-capable HEVC or AV1 encoder");
++  impl_->encoder_sw_format = source_pool->sw_format;
+   // VASurfaceIDs belong to a VADisplay, not just to a physical GPU. Adopt the
+   // decoder's device reference so even the resized pool shares that display.
+   AVBufferRef* reference = av_buffer_ref(source_pool->device_ref);
+@@ -536,8 +572,9 @@ UniqueAVFrame VaapiHipDeviceInterface::prepare_hardware_frame_for_encoding(
+   auto* source_pool = reinterpret_cast<AVHWFramesContext*>(frame.hw_frames_ctx->data);
+   auto* target_pool = reinterpret_cast<AVHWFramesContext*>(context->hw_frames_ctx->data);
+   STD_TORCH_CHECK(source_pool->device_ctx == target_pool->device_ctx &&
+-                  source_pool->sw_format == AV_PIX_FMT_NV12 && target_pool->sw_format == AV_PIX_FMT_NV12,
+-                  "Transcoding requires the same VAAPI device context and NV12 format");
++                  source_pool->sw_format == target_pool->sw_format &&
++                  (source_pool->sw_format == AV_PIX_FMT_NV12 || source_pool->sw_format == AV_PIX_FMT_P010LE),
++                  "Transcoding requires the same VAAPI device context and sample format");
+   STD_TORCH_CHECK(frame.width > 0 && frame.height > 0 && frame.crop_left == 0 && frame.crop_top == 0 &&
+                   frame.crop_right == 0 && frame.crop_bottom == 0,
+                   "Direct transcoding does not support decoder cropping");
+@@ -560,22 +597,35 @@ UniqueAVFrame VaapiHipDeviceInterface::prepare_hardware_frame_for_encoding(
+     ret->height = context->height;
+     error = av_frame_copy_props(ret.get(), &frame);
+     STD_TORCH_CHECK(error >= 0, "Cannot retain transcode frame properties");
+-    auto source = map_nv12_surface(frame, impl_->surfaces, false);
+-    auto destination = map_nv12_surface(*ret, impl_->surfaces, true);
++    auto source = map_semiplanar_surface(frame, impl_->surfaces, false);
++    auto destination = map_semiplanar_surface(*ret, impl_->surfaces, true);
+     auto scratch = torch::stable::empty(
+         {frame.height, context->width}, kStableFloat32, std::nullopt, device_);
+     auto* temporary = static_cast<float*>(scratch.mutable_data_ptr());
+     void* native_stream = nullptr;
+     TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
+     auto stream = static_cast<hipStream_t>(native_stream);
+-    launch_resize_uint8(source.data[0], destination.data[0], temporary,
+-        frame.width, frame.height, context->width, context->height, 1,
+-        source.pitches[0], destination.pitches[0], stream);
+-    check_hip(hipGetLastError());
+-    launch_resize_uint8(source.data[1], destination.data[1], temporary,
+-        (frame.width + 1) / 2, (frame.height + 1) / 2, context->width / 2, context->height / 2, 2,
+-        source.pitches[1], destination.pitches[1], stream);
+-    check_hip(hipGetLastError());
++    if (source_pool->sw_format == AV_PIX_FMT_P010LE) {
++      launch_resize_uint16(reinterpret_cast<const uint16_t*>(source.data[0]),
++          reinterpret_cast<uint16_t*>(destination.data[0]), temporary,
++          frame.width, frame.height, context->width, context->height, 1,
++          source.pitches[0], destination.pitches[0], stream, 6);
++      check_hip(hipGetLastError());
++      launch_resize_uint16(reinterpret_cast<const uint16_t*>(source.data[1]),
++          reinterpret_cast<uint16_t*>(destination.data[1]), temporary,
++          (frame.width + 1) / 2, (frame.height + 1) / 2, context->width / 2, context->height / 2, 2,
++          source.pitches[1], destination.pitches[1], stream, 6);
++      check_hip(hipGetLastError());
++    } else {
++      launch_resize_uint8(source.data[0], destination.data[0], temporary,
++          frame.width, frame.height, context->width, context->height, 1,
++          source.pitches[0], destination.pitches[0], stream);
++      check_hip(hipGetLastError());
++      launch_resize_uint8(source.data[1], destination.data[1], temporary,
++          (frame.width + 1) / 2, (frame.height + 1) / 2, context->width / 2, context->height / 2, 2,
++          source.pitches[1], destination.pitches[1], stream);
++      check_hip(hipGetLastError());
++    }
+     // Decoder and encoder can recycle these surfaces only after both passes.
+     check_hip(hipStreamSynchronize(stream));
+   }
+@@ -583,7 +633,7 @@ UniqueAVFrame VaapiHipDeviceInterface::prepare_hardware_frame_for_encoding(
+ }
+ 
+ std::string VaapiHipDeviceInterface::get_details() {
+-  std::string ret = "VAAPI linear surfaces -> HIP RGB uint8 + antialiased bilinear resize; no host pixel staging";
++  std::string ret = "VAAPI NV12/P010 -> HIP RGB uint8/float32 + antialiased resize; no host pixel staging";
+   return ret;
+ }
+ 
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.h b/src/torchcodec/_core/VaapiHipDeviceInterface.h
+index 8e061cc..31c744d 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.h
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.h
+@@ -6,7 +6,7 @@
+ 
+ namespace facebook::torchcodec {
+ 
+-// Explicit GPU-only variant. NV12 surfaces are consumed directly by HIP.
++// Explicit GPU-only variant. NV12/P010 surfaces are consumed directly by HIP.
+ class VaapiHipDeviceInterface final : public VaapiDeviceInterface {
+  public:
+   explicit VaapiHipDeviceInterface(const StableDevice& device);
+diff --git a/src/torchcodec/_core/color_conversion.cu b/src/torchcodec/_core/color_conversion.cu
+index 338e24f..5cb1d27 100644
+--- a/src/torchcodec/_core/color_conversion.cu
++++ b/src/torchcodec/_core/color_conversion.cu
+@@ -57,13 +57,13 @@ __device__ inline void write_rgb_pixel(
+ // We use Vec2T vectorized loads to read {y1,y2} and {y3,y4} in two
+ // reads, and {U,V} in one read. Then we apply the color matrix to produce
+ // 4 RGB pixels.
+-template <typename T, typename Vec2T>
++template <typename T, typename Vec2T, typename OutT = T, typename OutVec2T = Vec2T>
+ __global__ void yuv_to_rgb_kernel(
+     // __restrict__ tells the compiler those pointers never overlap with each
+     // other so it can optimize read and writes more aggressively.
+     const T* __restrict__ y_plane,
+     const T* __restrict__ uv_plane,
+-    T* __restrict__ rgb_output,
++    OutT* __restrict__ rgb_output,
+     int width,
+     int height,
+     int y_pitch_elements,
+@@ -80,11 +80,15 @@ __global__ void yuv_to_rgb_kernel(
+     return;
+   }
+   // Handle edges and odd RGB row strides without out-of-bounds or unaligned vectors.
+-  if (x + 1 == width || y + 1 == height || rgb_pitch_elements % 2 != 0) {
++  if (x + 1 == width || y + 1 == height || rgb_pitch_elements % 2 != 0 ||
++      y_pitch_elements % 2 != 0 || uv_pitch_elements % 2 != 0 ||
++      reinterpret_cast<uintptr_t>(y_plane) % alignof(Vec2T) != 0 ||
++      reinterpret_cast<uintptr_t>(uv_plane) % alignof(Vec2T) != 0 ||
++      reinterpret_cast<uintptr_t>(rgb_output) % alignof(OutVec2T) != 0) {
+     int uv_idx = (y / 2) * uv_pitch_elements + x;
+     for (int dy = 0; dy < 2 && y + dy < height; ++dy) {
+       for (int dx = 0; dx < 2 && x + dx < width; ++dx) {
+-        write_rgb_pixel<T>(
++        write_rgb_pixel<OutT>(
+             static_cast<float>(y_plane[(y + dy) * y_pitch_elements + x + dx] >> bit_shift),
+             static_cast<float>(uv_plane[uv_idx] >> bit_shift),
+             static_cast<float>(uv_plane[uv_idx + 1] >> bit_shift), cm,
+@@ -106,22 +110,22 @@ __global__ void yuv_to_rgb_kernel(
+       *reinterpret_cast<const Vec2T*>(&y_plane[y * y_pitch_elements + x]),
+       *reinterpret_cast<const Vec2T*>(&y_plane[(y + 1) * y_pitch_elements + x])};
+ 
+-  T* rgb_row = rgb_output + y * rgb_pitch_elements + x * 3;
++  OutT* rgb_row = rgb_output + y * rgb_pitch_elements + x * 3;
+ #pragma unroll
+   for (int row = 0; row < 2; ++row) {
+-    T a[3], b[3]; // a = {ra, ga, ba}, b = {rb, gb, bb}
+-    write_rgb_pixel<T>(
++    OutT a[3], b[3]; // a = {ra, ga, ba}, b = {rb, gb, bb}
++    write_rgb_pixel<OutT>(
+         static_cast<float>(y_pairs[row].x >> bit_shift), u, v, cm, a);
+-    write_rgb_pixel<T>(
++    write_rgb_pixel<OutT>(
+         static_cast<float>(y_pairs[row].y >> bit_shift), u, v, cm, b);
+ 
+     // 3 vectorized stores rather than 6 scalar ones.
+-    Vec2T raga = {a[0], a[1]};
+-    *(reinterpret_cast<Vec2T*>(&rgb_row[0])) = raga;
+-    Vec2T barb = {a[2], b[0]};
+-    *(reinterpret_cast<Vec2T*>(&rgb_row[2])) = barb;
+-    Vec2T gbbb = {b[1], b[2]};
+-    *(reinterpret_cast<Vec2T*>(&rgb_row[4])) = gbbb;
++    OutVec2T raga = {a[0], a[1]};
++    *(reinterpret_cast<OutVec2T*>(&rgb_row[0])) = raga;
++    OutVec2T barb = {a[2], b[0]};
++    *(reinterpret_cast<OutVec2T*>(&rgb_row[2])) = barb;
++    OutVec2T gbbb = {b[1], b[2]};
++    *(reinterpret_cast<OutVec2T*>(&rgb_row[4])) = gbbb;
+ 
+     rgb_row += rgb_pitch_elements; // go to next line
+   }
+@@ -131,8 +135,9 @@ __global__ void yuv_to_rgb_kernel(
+ // FFmpeg's unscaled planar YUV420P -> RGB shortcut requires even heights.
+ // Odd heights use a cubic chroma scaler; odd widths additionally require full
+ // horizontal chroma resolution. Keep this path separate from the 2x2 shortcut.
++template <typename OutT>
+ __global__ void odd_height_nv12_to_rgb_kernel(
+-    const uint8_t* y_plane, const uint8_t* uv_plane, uint8_t* rgb_output,
++    const uint8_t* y_plane, const uint8_t* uv_plane, OutT* rgb_output,
+     int width, int height, int y_pitch, int uv_pitch,
+     const ChromaFilter* vertical, const ChromaFilter* horizontal, ColorMatrix cm) {
+   int x = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -165,7 +170,7 @@ __global__ void odd_height_nv12_to_rgb_kernel(
+     u += hu * vf.weights[j];
+     v += hv * vf.weights[j];
+   }
+-  if (!horizontal) {
++  if (!horizontal && sizeof(OutT) == 1) {
+     // Half-width RGB conversion quantizes chroma before its colour lookup.
+     u = fminf(fmaxf(floorf(u + 0.5f), 0.0f), 255.0f);
+     v = fminf(fmaxf(floorf(v + 0.5f), 0.0f), 255.0f);
+@@ -174,22 +179,22 @@ __global__ void odd_height_nv12_to_rgb_kernel(
+     bool full_range = cm.m[0][0] == 1.0f;
+     float cy = full_range ? 1.0f : 76309.0f / 65536.0f;
+     float base = (full_range ? 384.0f : 326.0f) * cy - (full_range ? 384.0f : 400.0f);
+-    uint8_t* out = rgb_output + (y * width + x) * 3;
++    OutT* out = rgb_output + (y * width + x) * 3;
+     for (int c = 0; c < 3; ++c) {
+       float ui = cm.m[c][1] / cy;
+       float vi = cm.m[c][2] / cy;
+       float shift = floorf(u * ui) - floorf(128.0f * ui) + floorf(v * vi) - floorf(128.0f * vi);
+       float value = (y_plane[y * y_pitch + x] + shift) * cy + base + 0.5f;
+-      out[c] = static_cast<uint8_t>(fminf(fmaxf(value, 0.0f), 255.0f));
++      out[c] = static_cast<OutT>(fminf(fmaxf(value, 0.0f), 255.0f));
+     }
+     return;
+-  } else {
++  } else if (sizeof(OutT) == 1) {
+     // Full-width RGB conversion retains fractional chroma and rounds RGB.
+     for (int c = 0; c < 3; ++c) {
+       cm.m[c][3] += 0.5f;
+     }
+   }
+-  write_rgb_pixel<uint8_t>(y_plane[y * y_pitch + x], u, v, cm, rgb_output + (y * width + x) * 3);
++  write_rgb_pixel<OutT>(y_plane[y * y_pitch + x], u, v, cm, rgb_output + (y * width + x) * 3);
+ }
+ 
+ void launch_odd_height_nv12_to_rgb_kernel(
+@@ -203,6 +208,17 @@ void launch_odd_height_nv12_to_rgb_kernel(
+   odd_height_nv12_to_rgb_kernel<<<grid, block, 0, stream>>>(
+       y_plane, uv_plane, rgb_output, width, height, y_pitch, uv_pitch, vertical, horizontal, cm);
+ }
++void launch_odd_height_nv12_to_rgb16_kernel(
++    const uint8_t* y_plane, const uint8_t* uv_plane, uint16_t* rgb_output,
++    int width, int height, int y_pitch, int uv_pitch,
++    const ChromaFilter* vertical, const ChromaFilter* horizontal,
++    const float color_matrix[3][4], ColorConversionStream stream) {
++  const auto& cm = *reinterpret_cast<const ColorMatrix*>(color_matrix);
++  dim3 block(32, 4);
++  dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
++  odd_height_nv12_to_rgb_kernel<<<grid, block, 0, stream>>>(
++      y_plane, uv_plane, rgb_output, width, height, y_pitch, uv_pitch, vertical, horizontal, cm);
++}
+ #endif
+ 
+ void launch_nv12_to_rgb_kernel(
+@@ -272,6 +288,34 @@ void launch_p016_to_rgb16_kernel(
+       cm);
+ }
+ 
++#ifdef TORCHCODEC_USE_HIP
++void launch_semiplanar_to_rgb_kernel(
++    const uint8_t* y_plane, const uint8_t* uv_plane, uint8_t* rgb_output,
++    int width, int height, int y_pitch, int uv_pitch, int rgb_pitch,
++    bool input16, bool output16, int bit_shift,
++    const float color_matrix[3][4], ColorConversionStream stream) {
++  const auto& cm = *reinterpret_cast<const ColorMatrix*>(color_matrix);
++  dim3 block(32, 2);
++  dim3 grid(((width + 1) / 2 + block.x - 1) / block.x, ((height + 1) / 2 + block.y - 1) / block.y);
++  if (input16 && output16) {
++    launch_p016_to_rgb16_kernel(reinterpret_cast<const uint16_t*>(y_plane),
++        reinterpret_cast<const uint16_t*>(uv_plane), reinterpret_cast<uint16_t*>(rgb_output),
++        width, height, y_pitch, uv_pitch, rgb_pitch, bit_shift, color_matrix, stream);
++  } else if (input16) {
++    yuv_to_rgb_kernel<uint16_t, ushort2, uint8_t, uchar2><<<grid, block, 0, stream>>>(
++        reinterpret_cast<const uint16_t*>(y_plane), reinterpret_cast<const uint16_t*>(uv_plane),
++        rgb_output, width, height, y_pitch / 2, uv_pitch / 2, rgb_pitch, bit_shift, cm);
++  } else if (output16) {
++    yuv_to_rgb_kernel<uint8_t, uchar2, uint16_t, ushort2><<<grid, block, 0, stream>>>(
++        y_plane, uv_plane, reinterpret_cast<uint16_t*>(rgb_output),
++        width, height, y_pitch, uv_pitch, rgb_pitch / 2, 0, cm);
++  } else {
++    launch_nv12_to_rgb_kernel(y_plane, uv_plane, rgb_output, width, height,
++        y_pitch, uv_pitch, rgb_pitch, color_matrix, stream);
++  }
++}
++#endif
++
+ // YUV 4:4:4 is planar with three full-resolution planes, so there is no 2x2
+ // block to exploit: one thread per pixel. Used for the CPU-fallback frames that
+ // we upload as yuv444p / yuv444p16le rather than downsample to NV12.
+diff --git a/src/torchcodec/_core/color_conversion.h b/src/torchcodec/_core/color_conversion.h
+index 179244c..6c4385a 100644
+--- a/src/torchcodec/_core/color_conversion.h
++++ b/src/torchcodec/_core/color_conversion.h
+@@ -37,6 +37,19 @@ void launch_odd_height_nv12_to_rgb_kernel(
+     int width, int height, int y_pitch, int uv_pitch,
+     const ChromaFilter* vertical, const ChromaFilter* horizontal,
+     const float color_matrix[3][4], ColorConversionStream stream);
++
++void launch_odd_height_nv12_to_rgb16_kernel(
++    const uint8_t* y_plane, const uint8_t* uv_plane, uint16_t* rgb_output,
++    int width, int height, int y_pitch, int uv_pitch,
++    const ChromaFilter* vertical, const ChromaFilter* horizontal,
++    const float color_matrix[3][4], ColorConversionStream stream);
++
++void launch_semiplanar_to_rgb_kernel(
++    const uint8_t* y_plane, const uint8_t* uv_plane, uint8_t* rgb_output,
++    int width, int height, int y_pitch, int uv_pitch, int rgb_pitch,
++    bool input16, bool output16, int bit_shift,
++    const float color_matrix[3][4], ColorConversionStream stream);
++
+ #endif
+ 
+ void launch_nv12_to_rgb_kernel(
+diff --git a/src/torchcodec/encoders/_transcode.py b/src/torchcodec/encoders/_transcode.py
+index 55cc0a0..754d99f 100644
+--- a/src/torchcodec/encoders/_transcode.py
++++ b/src/torchcodec/encoders/_transcode.py
+@@ -22,7 +22,7 @@ class TranscodeResult:
+ 
+ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+                     size=None, stream_index=None, qp=18, audio="error") -> TranscodeResult:
+-    """Transcode one local progressive SDR video stream entirely on the GPU.
++    """Transcode one local progressive SDR or supported HDR stream on the GPU.
+ 
+     ``size`` is an optional (height, width) pair for GPU Y/UV bilinear resize.
+     Timestamps are rebased to zero while preserving their intervals, including
+@@ -33,9 +33,12 @@ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+     Output files must not exist. Failure removes only this call's new output.
+ 
+     Requires ENABLE_VAAPI_HIP=ON and TORCHCODEC_VAAPI_DEVICE matching the requested
+-    ROCm device. NV12 input and even output sizes only; HEVC/AV1 have additional
+-    documented alignment restrictions on the tested VAAPI stack. Rotation,
+-    non-square pixels, interlacing, HDR and dynamic formats are rejected.
++    ROCm device. NV12/P010 input and even output sizes only; HEVC/AV1 have
++    additional documented alignment restrictions on the tested VAAPI stack.
++    P010 needs a 10-bit-capable encoder. PQ/HLG HDR preservation requires P010,
++    BT2020 nonconstant-luminance and HEVC; supported static HDR metadata is kept.
++    This does not tone-map, linearize or convert colour primaries. Dynamic HDR,
++    rotation, non-square pixels, interlacing and dynamic formats are rejected.
+     """
+     source = Path(source)
+     destination = Path(destination)
+diff --git a/src/torchcodec/transforms/__init__.py b/src/torchcodec/transforms/__init__.py
+index 4720e4e..c676252 100644
+--- a/src/torchcodec/transforms/__init__.py
++++ b/src/torchcodec/transforms/__init__.py
+@@ -10,3 +10,5 @@ from ._decoder_transforms import (  # noqa
+     RandomCrop,
+     Resize,
+ )
++
++from ._hdr import hdr_to_linear, hdr_to_sdr  # noqa
+diff --git a/src/torchcodec/transforms/_hdr.py b/src/torchcodec/transforms/_hdr.py
+new file mode 100644
+index 0000000..a23eea6
+--- /dev/null
++++ b/src/torchcodec/transforms/_hdr.py
+@@ -0,0 +1,114 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""Explicit bounded RGB HDR operations; pixel calculations stay on the tensor device."""
++import math
++
++import torch
++
++
++def _rgb_input(rgb, transfer, color_primaries, dimension_order):
++    if not isinstance(rgb, torch.Tensor) or rgb.dtype not in (torch.float16, torch.float32, torch.float64):
++        raise ValueError("HDR operations require a floating-point RGB tensor")
++    if rgb.ndim < 3 or rgb.numel() == 0 or dimension_order not in {"NCHW", "NHWC"}:
++        raise ValueError("Supply a nonempty RGB image/batch and NCHW or NHWC dimension_order")
++    channel = -3 if dimension_order == "NCHW" else -1
++    if rgb.shape[channel] != 3 or color_primaries != "bt2020":
++        raise ValueError("HDR operations currently require three BT2020 RGB channels")
++    if transfer not in {"pq", "smpte2084", "hlg", "arib-std-b67"}:
++        raise ValueError("Specify PQ/smpte2084 or HLG/arib-std-b67 transfer explicitly")
++    # Scalar checks synchronize a GPU; they do not download pixel arrays.
++    # Fusing/overlapping this work belongs to the asynchronous pipeline stage.
++    if not torch.isfinite(rgb).all().item() or (rgb < 0).any().item() or (rgb > 1).any().item():
++        raise ValueError("HDR coded RGB must be finite and normalized to [0, 1]")
++    dtype = torch.float64 if rgb.dtype == torch.float64 else torch.float32
++    return rgb.to(dtype).movedim(channel, -1), channel
++
++
++def _positive_nits(value, name):
++    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
++        raise ValueError(f"{name} must be a finite positive luminance in cd/m2")
++    return float(value)
++
++
++def _linear_rgb(rgb, transfer, peak_nits):
++    if transfer in {"pq", "smpte2084"}:
++        if peak_nits is not None:
++            raise ValueError("PQ is absolute; peak_nits is only an HLG display parameter")
++        # ST2084/BT2100 EOTF; output is absolute display-linear cd/m2.
++        m1, m2 = 2610 / 16384, 2523 / 32
++        c1, c2, c3 = 3424 / 4096, 2413 / 128, 2392 / 128
++        powered = rgb.pow(1 / m2)
++        ret = 10000 * ((powered - c1).clamp_min(0) / (c2 - c3 * powered)).pow(1 / m1)
++    else:
++        peak = _positive_nits(peak_nits, "HLG peak_nits")
++        if not 1 <= peak <= 10000:
++            raise ValueError("HLG peak_nits must be in [1, 10000] cd/m2")
++        a, b, c = 0.17883277, 0.28466892, 0.55991073
++        scene = torch.where(rgb <= 0.5, rgb.square() / 3, ((rgb - c) / a).exp().add(b) / 12)
++        # BT2100-3 Note5f: use the extended formula outside the monitoring range.
++        gamma = 1.2 + 0.42 * math.log10(peak / 1000) if 400 <= peak <= 2000 else (
++            1.2 * 1.111 ** math.log2(peak / 1000))
++        luminance = (scene * scene.new_tensor([0.2627, 0.6780, 0.0593])).sum(-1, keepdim=True)
++        gain = luminance.clamp_min(torch.finfo(scene.dtype).tiny).pow(gamma - 1)
++        ret = peak * scene * gain
++    return ret
++
++def hdr_to_linear(rgb, *, transfer, color_primaries, peak_nits=None, dimension_order="NCHW"):
++    """Convert bounded BT2020 PQ/HLG coded RGB to display-linear RGB in cd/m2.
++
++    Pass transfer/primaries explicitly, normally from decoder metadata. PQ has
++    an absolute 10000-nit coding range; leave peak_nits unset. HLG requires the
++    nominal display peak (1..10000 nits) and includes the luminance-dependent OOTF with
++    BT2100-3 system gamma. The reference display black level is zero.
++
++    Input may be CHW/HWC or batches with leading dimensions. Floating input is
++    normalized coded RGB in [0,1]; production headroom/negative PLUGE is not
++    supported. Float16 is promoted to float32; float64 is retained. Output keeps
++    input layout/device and BT2020 primaries. No tone mapping/gamut change occurs.
++    Implemented with tensor operations on CPU or GPU; scalar validation syncs.
++    """
++    prepared, channel = _rgb_input(rgb, transfer, color_primaries, dimension_order)
++    return _linear_rgb(prepared, transfer, peak_nits).movedim(-1, channel)
++
++
++def hdr_to_sdr(rgb, *, transfer, color_primaries, source_peak_nits, target_peak_nits=100,
++               dimension_order="NCHW", output_dtype=torch.float32):
++    """Tone-map bounded BT2020 HDR RGB to full-range transfer-encoded BT709 RGB.
++
++    Explicit source/target peaks are in cd/m2; source_peak_nits must be >= target.
++    HLG uses source_peak_nits for display interpretation. PQ remains absolute;
++    source_peak_nits selects the tone curve white point, not its EOTF scale.
++    An extended Reinhard luminance curve maps the selected source peak to target
++    peak while preserving RGB ratios before BT2020->BT709 gamut conversion.
++    Out-of-gamut channels are clipped, not perceptually gamut-compressed. BT709
++    OETF follows; output is float32/float16 [0,1] or rounded uint8 [0,255].
++
++    This is an explicit rendering operation, never applied by decoding or
++    HDR-preserving transcoding. Output must be tagged BT709 SDR; do not copy HDR
++    mastering/transfer metadata to it. Layout/device are retained. Pixel arrays
++    stay on the input device; this initial tensor implementation is not fused.
++    """
++    source = _positive_nits(source_peak_nits, "source_peak_nits")
++    target = _positive_nits(target_peak_nits, "target_peak_nits")
++    if source < target or source > 10000 or output_dtype not in (torch.uint8, torch.float16, torch.float32):
++        raise ValueError("Require target <= source <= 10000 nits and uint8/float16/float32 output")
++    prepared, channel = _rgb_input(rgb, transfer, color_primaries, dimension_order)
++    linear = _linear_rgb(prepared, transfer, source if transfer in {"hlg", "arib-std-b67"} else None)
++    luminance = (linear * linear.new_tensor([0.2627, 0.6780, 0.0593])).sum(-1, keepdim=True)
++    relative = luminance / target
++    white = source / target
++    mapped = (relative * (1 + relative / (white * white)) / (1 + relative)).clamp(0, 1)
++    scale = mapped / luminance.clamp_min(torch.finfo(linear.dtype).tiny)
++    linear = linear * scale
++    # Explicit per-pixel colour arithmetic avoids tiny 3x3 BLAS dispatch/fallback
++    # on MI210. It can later be fused with the transfer/tone curve operations.
++    red, green, blue = linear.unbind(-1)
++    linear = torch.stack((1.66049100 * red - 0.58764114 * green - 0.07284986 * blue,
++                          -0.12455047 * red + 1.13289990 * green - 0.00834942 * blue,
++                          -0.01815076 * red - 0.10057890 * green + 1.11872966 * blue), -1).clamp(0, 1)
++    encoded = torch.where(linear < 0.018, linear * 4.5, 1.099 * linear.pow(0.45) - 0.099)
++    encoded = encoded.clamp(0, 1).movedim(-1, channel)
++    if output_dtype == torch.uint8:
++        encoded = (encoded * 255).round()
++    return encoded.to(output_dtype)
+diff --git a/test/test_hdr_tensor_ops.py b/test/test_hdr_tensor_ops.py
+new file mode 100644
+index 0000000..4a1ef4a
+--- /dev/null
++++ b/test/test_hdr_tensor_ops.py
+@@ -0,0 +1,169 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""Reference anchors and colourimetry checks for explicit HDR tensor rendering."""
++import math
++import os
++
++import numpy as np
++import pytest
++import torch
++from torchcodec.transforms import hdr_to_linear, hdr_to_sdr
++
++DEVICES = ["cpu"] + [f"cuda:{i}" for i in range(torch.cuda.device_count())]
++OPTIONS = dict(color_primaries="bt2020")
++
++
++def pq_signal(nits):
++    # Forward ST2084, independent scalar reference for chosen physical intensities.
++    ratio = (nits / 10000) ** (2610 / 16384)
++    return ((3424 / 4096 + (2413 / 128) * ratio) / (1 + (2392 / 128) * ratio)) ** (2523 / 32)
++
++
++def hlg_signal(scene):
++    return math.sqrt(3 * scene) if scene <= 1 / 12 else (
++        0.17883277 * math.log(12 * scene - 0.28466892) + 0.55991073)
++
++
++@pytest.mark.parametrize("device", DEVICES)
++def test_pq_physical_anchors(device):
++    nits = [0, 0.01, 1, 100, 1000, 10000]
++    signals = [pq_signal(n) for n in nits]
++    assert abs(signals[3] - 0.508078421517399) < 1e-12
++    assert abs(signals[4] - 0.751827096247041) < 1e-12
++    image = torch.tensor(signals, dtype=torch.float32, device=device).reshape(1, 1, -1).expand(3, 2, -1)
++    actual = hdr_to_linear(image, transfer="smpte2084", **OPTIONS)
++    expected = torch.tensor(nits, device=device).reshape(1, 1, -1).expand_as(actual)
++    assert actual.device == image.device and actual.dtype == torch.float32
++    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
++
++
++@pytest.mark.parametrize("device", DEVICES)
++@pytest.mark.parametrize("peak", [100, 400, 1000, 2000, 4000])
++def test_hlg_display_ootf_and_colour_ratios(device, peak):
++    scene = [0.01, 0.2, 0.8]
++    image = torch.tensor([hlg_signal(x) for x in scene], device=device).reshape(3, 1, 1)
++    gamma = 1.2 + 0.42 * math.log10(peak / 1000) if 400 <= peak <= 2000 else (
++        1.2 * 1.111 ** math.log2(peak / 1000))
++    luminance = sum(c * x for c, x in zip([0.2627, 0.6780, 0.0593], scene))
++    expected = torch.tensor([peak * x * luminance ** (gamma - 1) for x in scene],
++                            device=device).reshape(3, 1, 1)
++    actual = hdr_to_linear(image, transfer="arib-std-b67", peak_nits=peak, **OPTIONS)
++    torch.testing.assert_close(actual, expected, rtol=2e-6, atol=1e-5)
++    # A per-channel gamma implementation would alter these scene colour ratios.
++    torch.testing.assert_close(actual[:, 0, 0] / actual[1, 0, 0],
++                               torch.tensor(scene, device=device) / scene[1], rtol=2e-6, atol=1e-6)
++
++
++@pytest.mark.parametrize("device", DEVICES)
++@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.uint8])
++@pytest.mark.parametrize("order", ["NCHW", "NHWC"])
++def test_tone_black_white_layout_and_input_lifetime(device, dtype, order):
++    source = torch.tensor([0., pq_signal(1000)], device=device).reshape(1, 1, 2).expand(3, 5, 2)
++    image = source.unsqueeze(0).expand(2, -1, -1, -1)
++    if order == "NHWC":
++        image = image.permute(0, 2, 3, 1)
++    before = image.clone()
++    result = hdr_to_sdr(image, transfer="pq", source_peak_nits=1000, dimension_order=order,
++                        output_dtype=dtype, **OPTIONS)
++    assert result.shape == image.shape and result.device == image.device and result.dtype == dtype
++    torch.testing.assert_close(image, before, rtol=0, atol=0)
++    planar = result if order == "NCHW" else result.permute(0, 3, 1, 2)
++    assert planar[..., 0].abs().max() == 0
++    target = torch.full_like(planar[..., 1], 255 if dtype == torch.uint8 else 1)
++    torch.testing.assert_close(planar[..., 1], target, rtol=0, atol=0 if dtype == torch.uint8 else 1e-5)
++
++
++def rgb_to_xyz(primaries):
++    # Derive colour conversion independently from chromaticity coordinates.
++    columns = np.array([[x / y, 1, (1 - x - y) / y] for x, y in primaries]).T
++    white = np.array([0.3127 / 0.3290, 1, (1 - 0.3127 - 0.3290) / 0.3290])
++    return columns @ np.diag(np.linalg.solve(columns, white))
++
++
++@pytest.mark.parametrize("device", DEVICES)
++def test_tone_gamut_conversion_from_primary_coordinates(device):
++    matrix = np.linalg.solve(rgb_to_xyz([(0.64, 0.33), (0.30, 0.60), (0.15, 0.06)]),
++                             rgb_to_xyz([(0.708, 0.292), (0.170, 0.797), (0.131, 0.046)]))
++    nits = np.array([10., 20., 30.])
++    expected_linear = np.clip(matrix @ (nits / 100), 0, 1)
++    expected = np.where(expected_linear < 0.018, expected_linear * 4.5,
++                        1.099 * expected_linear ** 0.45 - 0.099)
++    image = torch.tensor([pq_signal(x) for x in nits], device=device, dtype=torch.float64).reshape(3, 1, 1)
++    # Equal source/target peaks make the luminance curve the identity.
++    actual = hdr_to_sdr(image, transfer="pq", source_peak_nits=100, target_peak_nits=100, **OPTIONS)
++    torch.testing.assert_close(actual.cpu().flatten(), torch.tensor(expected, dtype=torch.float32),
++                               rtol=0, atol=1e-6)
++
++
++@pytest.mark.parametrize("device", DEVICES)
++def test_tone_monotonic_and_bounded(device):
++    signal = torch.linspace(0, 1, 1025, device=device).reshape(1, 1, -1).expand(3, 1, -1)
++    output = hdr_to_sdr(signal, transfer="pq", source_peak_nits=1000, **OPTIONS)
++    assert torch.isfinite(output).all() and output.min() >= 0 and output.max() <= 1
++    assert (output[..., 1:] >= output[..., :-1] - 1e-6).all()
++
++
++@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.01, 1.01])
++def test_invalid_signal_rejected(bad):
++    image = torch.full((3, 1, 1), bad)
++    with pytest.raises(ValueError, match="finite and normalized"):
++        hdr_to_linear(image, transfer="pq", **OPTIONS)
++
++
++@pytest.mark.parametrize("peak", [None, 0, -1, float("nan"), float("inf"), True, 10001])
++def test_invalid_hlg_peak_rejected(peak):
++    with pytest.raises(ValueError):
++        hdr_to_linear(torch.zeros(3, 1, 1), transfer="hlg", peak_nits=peak, **OPTIONS)
++
++
++def test_bad_metadata_and_dtype_rejected():
++    image = torch.zeros(3, 1, 1)
++    for transfer, primaries in [("bt709", "bt2020"), ("pq", "bt709")]:
++        with pytest.raises(ValueError):
++            hdr_to_linear(image, transfer=transfer, color_primaries=primaries)
++    with pytest.raises(ValueError):
++        hdr_to_linear(image.to(torch.uint8), transfer="pq", **OPTIONS)
++    with pytest.raises(ValueError):
++        hdr_to_linear(image, transfer="pq", peak_nits=1000, **OPTIONS)
++    with pytest.raises(ValueError):
++        hdr_to_sdr(image, transfer="pq", source_peak_nits=50, target_peak_nits=100, **OPTIONS)
++
++
++@pytest.mark.skipif(not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test")
++@pytest.mark.parametrize("device", [d for d in DEVICES if d != "cpu"])
++@pytest.mark.parametrize("transfer", ["smpte2084", "arib-std-b67"])
++def test_explicit_hdr_to_sdr_encoding(tmp_path, monkeypatch, device, transfer):
++    from torchcodec.decoders import VideoDecoder, set_cuda_backend
++    from torchcodec.encoders import Encoder
++    from .test_vaapi_hip_formats import probe
++    import subprocess
++    source, destination = tmp_path / "hdr.mp4", tmp_path / "sdr.mp4"
++    command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=192x128:rate=24",
++               "-frames:v", "12", "-pix_fmt", "yuv420p10le", "-c:v", "libx265",
++               "-x265-params", "log-level=error:pools=1:frame-threads=1:repeat-headers=1",
++               "-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", transfer,
++               "-color_range", "tv", str(source)]
++    subprocess.run(command, check=True, capture_output=True)
++    index = torch.device(device).index
++    monkeypatch.setenv("TORCHCODEC_VAAPI_DEVICE", f"/dev/dri/renderD{128 + index}")
++    with set_cuda_backend("vaapi_hip"):
++        decoder = VideoDecoder(source, device=device, output_dtype=torch.float32)
++    assert decoder.metadata.color_transfer_characteristic == transfer
++    encoder = Encoder()
++    video = encoder.add_video(width=192, height=128, frame_rate=24, device=device,
++                              codec="h264_vaapi", extra_options={"qp": "18"})
++    with encoder.open_file(destination):
++        for index in range(len(decoder)):
++            rendered = hdr_to_sdr(decoder.get_frame_at(index).data, transfer=transfer,
++                                  color_primaries=decoder.metadata.color_primaries,
++                                  source_peak_nits=1000, output_dtype=torch.uint8)
++            assert rendered.device == torch.device(device)
++            video.add_frames(rendered.unsqueeze(0))
++    output = probe(destination)
++    assert len(output["frames"]) == 12
++    for key in ["color_space", "color_transfer", "color_primaries"]:
++        assert output["streams"][0][key] == "bt709"
++    assert output["streams"][0]["pix_fmt"] == "yuv420p"
++    assert all("HDR" not in item["side_data_type"] and "Mastering" not in item["side_data_type"]
++               for frame in output["frames"] for item in frame.get("side_data_list", []))
+diff --git a/test/test_vaapi_hip.py b/test/test_vaapi_hip.py
+index 7168cba..071afd4 100644
+--- a/test/test_vaapi_hip.py
++++ b/test/test_vaapi_hip.py
+@@ -64,9 +64,11 @@ def test_physical_device_mismatch():
+         make_decoder("vaapi_hip", other)
+ 
+ 
+-def test_unsupported_dtype():
+-    with pytest.raises(RuntimeError, match="uint8 output only"):
+-        make_decoder("vaapi_hip", DEVICE, output_dtype="float32")
++def test_float32_output():
++    decoder = make_decoder("vaapi_hip", DEVICE, output_dtype="float32")
++    result = get_next_frame(decoder)[0]
++    assert result.dtype == torch.float32
++    assert torch.isfinite(result).all() and result.min() >= 0 and result.max() <= 1
+ 
+ 
+ @pytest.mark.parametrize("filename", ["nasa_13013.mp4", "testsrc2_odd_height_and_width_vp9.mp4"])
+@@ -96,10 +98,12 @@ def test_public_video_decoder():
+     assert actual.duration_seconds == expected.duration_seconds
+ 
+ 
+-def test_p010_rejected():
+-    decoder = make_decoder("vaapi_hip", DEVICE, path=VIDEO.parent / "testsrc2_hdr.mp4")
+-    with pytest.raises(RuntimeError, match="NV12 video only"):
+-        get_next_frame(decoder)
++def test_p010_coded_rgb_output():
++    # This checks 10-bit sample conversion, not HDR display rendering/tone mapping.
++    decoder = make_decoder("vaapi_hip", DEVICE, output_dtype="float32", path=VIDEO.parent / "testsrc2_hdr.mp4")
++    result = get_next_frame(decoder)[0]
++    assert result.dtype == torch.float32 and tuple(result.shape) == (3, 180, 320)
++    assert torch.isfinite(result).all() and result.min() >= 0 and result.max() <= 1
+ 
+ 
+ @pytest.mark.parametrize("filename", ["testsrc2_odd_height_vp9.mp4", "testsrc2_odd_height_and_width_vp9.mp4"])
+diff --git a/test/test_vaapi_hip_formats.py b/test/test_vaapi_hip_formats.py
+new file mode 100644
+index 0000000..6ef0826
+--- /dev/null
++++ b/test/test_vaapi_hip_formats.py
+@@ -0,0 +1,253 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""P010 reference tests use known lossless YUV, not the GPU conversion implementation."""
++import gc
++import json
++import os
++import subprocess
++from pathlib import Path
++
++import pytest
++import torch
++import torch.nn.functional as F
++from torchcodec._core.ops import get_frame_at_index, get_frames_at_indices, get_next_frame
++from torchcodec.decoders import VideoDecoder, set_cuda_backend
++from torchcodec.transforms import Resize
++from torchcodec.encoders import transcode_video
++from .test_vaapi import make_decoder
++
++pytestmark = pytest.mark.skipif(not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test")
++DEVICE = os.environ.get("TORCHCODEC_HIP_TEST_DEVICE", "cuda:0")
++
++
++@pytest.fixture(scope="module")
++def clips(tmp_path_factory):
++    directory = tmp_path_factory.mktemp("p010-reference")
++    cache = {}
++
++    def create(width, height, matrix="bt709", full=False, colour=False):
++        key = (width, height, matrix, full, colour)
++        if key not in cache:
++            y_base = torch.arange(width * height, dtype=torch.int32).reshape(height, width)
++            ch, cw = (height + 1) // 2, (width + 1) // 2
++            c_base = torch.arange(ch * cw, dtype=torch.int32).reshape(ch, cw)
++            planes = []
++            for index in range(12):
++                y = (y_base + index * 37) % (1024 if full else 877) + (0 if full else 64)
++                u = (c_base * 3 + index * 7) % 513 + 256 if colour else torch.full((ch, cw), 512)
++                v = (c_base * 5 + index * 11) % 513 + 256 if colour else torch.full((ch, cw), 512)
++                planes.append((y, u, v))
++            stem = f"{width}x{height}-{matrix}-{full}-{colour}"
++            raw, video = directory / (stem + ".yuv"), directory / (stem + ".webm")
++            raw.write_bytes(b"".join(p.to(torch.uint16).numpy().tobytes() for frame in planes for p in frame))
++            command = ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "yuv420p10le",
++                       "-video_size", f"{width}x{height}", "-framerate", "24", "-i", str(raw),
++                       "-c:v", "libvpx-vp9", "-profile:v", "2", "-lossless", "1", "-cpu-used", "8",
++                       "-threads", "2", "-color_range", "pc" if full else "tv", "-colorspace", matrix,
++                       "-color_trc", "bt709", "-color_primaries", "bt2020" if matrix == "bt2020nc" else "bt709",
++                       str(video)]
++            subprocess.run(command, check=True, capture_output=True)
++            # Prove the encoded fixture preserves every reference sample independently.
++            decoded = subprocess.run(["ffmpeg", "-v", "error", "-i", str(video), "-pix_fmt", "yuv420p10le",
++                                      "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
++            assert decoded == raw.read_bytes()
++            (directory / (stem + ".command.json")).write_text(json.dumps(command) + "\n")
++            cache[key] = video, planes
++        return cache[key]
++    return create
++
++
++def reference_rgb(frame, matrix="bt709", full=False, dtype="float32"):
++    y, u, v = (plane.to(torch.float64) for plane in frame)
++    height, width = y.shape
++    u = u.repeat_interleave(2, 0).repeat_interleave(2, 1)[:height, :width] - 512
++    v = v.repeat_interleave(2, 0).repeat_interleave(2, 1)[:height, :width] - 512
++    kr, kb = {"bt709": (0.2126, 0.0722), "smpte170m": (0.299, 0.114),
++              "bt2020nc": (0.2627, 0.0593)}[matrix]
++    kg = 1 - kr - kb
++    y = y / 1023 if full else (y - 64) / 876
++    u = u / (1023 if full else 896)
++    v = v / (1023 if full else 896)
++    rgb = torch.stack((y + 2 * (1 - kr) * v,
++                       y - 2 * kb * (1 - kb) / kg * u - 2 * kr * (1 - kr) / kg * v,
++                       y + 2 * (1 - kb) * u)).clamp(0, 1)
++    scale = 255 if dtype == "uint8" else 65535
++    quantized = (rgb * scale).floor()
++    return quantized.to(torch.uint8) if dtype == "uint8" else (quantized / scale).to(torch.float32)
++
++
++@pytest.mark.parametrize("width,height", [(128, 128), (129, 128), (128, 129), (129, 129)])
++@pytest.mark.parametrize("dtype", ["auto", "float32", "uint8"])
++def test_p010_precision_seek_and_batch(clips, width, height, dtype):
++    path, planes = clips(width, height)
++    decoder = make_decoder("vaapi_hip", DEVICE, output_dtype=dtype, path=path)
++    output_dtype = "float32" if dtype == "auto" else dtype
++    tolerance = 2 / 65535 if output_dtype == "float32" else 1
++    for index in [0, 1, 9, 0, 4]:
++        result = get_frame_at_index(decoder, frame_index=index)
++        expected = reference_rgb(planes[index], dtype=output_dtype)
++        assert result[0].device == torch.device(DEVICE)
++        torch.testing.assert_close(result[0].cpu(), expected, rtol=0, atol=tolerance)
++        assert abs(result[1].item() - index / 24) <= 0.0011
++    indices = [8, 2, 8, 0, 11]
++    result = get_frames_at_indices(decoder, frame_indices=indices)[0]
++    expected = torch.stack([reference_rgb(planes[i], dtype=output_dtype) for i in indices])
++    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=tolerance)
++    if output_dtype == "float32":
++        assert result[0, 0].unique().numel() > 800
++        assert ((result * 255 - (result * 255).round()).abs() > 0.01).any()
++
++
++@pytest.mark.parametrize("matrix", ["bt709", "smpte170m", "bt2020nc"])
++@pytest.mark.parametrize("full", [False, True])
++@pytest.mark.parametrize("dtype", ["float32", "uint8"])
++def test_p010_colour_and_range(clips, matrix, full, dtype):
++    path, planes = clips(128, 128, matrix, full, True)
++    decoder = make_decoder("vaapi_hip", DEVICE, output_dtype=dtype, path=path)
++    actual = get_frame_at_index(decoder, frame_index=3)[0].cpu()
++    expected = reference_rgb(planes[3], matrix, full, dtype)
++    torch.testing.assert_close(actual, expected, rtol=0, atol=2 / 65535 if dtype == "float32" else 1)
++
++
++@pytest.mark.parametrize("width,height", [(128, 128), (129, 128), (128, 129), (129, 129)])
++@pytest.mark.parametrize("size", [(33, 47), (193, 195)])
++def test_p010_float_resize_and_layout(clips, width, height, size):
++    path, planes = clips(width, height)
++    expected = reference_rgb(planes[4])
++    expected = F.interpolate(expected.unsqueeze(0), size=size, mode="bilinear",
++                             align_corners=False, antialias=True)[0]
++    with torch.cuda.device(DEVICE), set_cuda_backend("vaapi_hip"):
++        decoder = VideoDecoder(path, device=DEVICE, dimension_order="NHWC", output_dtype=torch.float32,
++                               transforms=[Resize(size)])
++        actual = decoder.get_frame_at(4).data
++    assert actual.shape == (*size, 3)
++    torch.testing.assert_close(actual.cpu().permute(2, 0, 1), expected, rtol=0, atol=4 / 65535)
++
++
++def test_p010_stream_lifetime_and_fds(clips):
++    path, _ = clips(129, 129)
++    gc.collect()
++    before = len(list(Path("/proc/self/fd").iterdir()))
++    stream = torch.cuda.Stream(device=DEVICE)
++    for _ in range(6):
++        with torch.cuda.stream(stream):
++            decoder = make_decoder("vaapi_hip", DEVICE, output_dtype="float32", path=path)
++            retained = get_next_frame(decoder)[0]
++            expected = retained.clone()
++            del decoder
++        stream.synchronize()
++        torch.testing.assert_close(retained, expected, rtol=0, atol=0)
++    gc.collect()
++    assert len(list(Path("/proc/self/fd").iterdir())) <= before + 2
++
++
++@pytest.fixture(scope="module")
++def hdr_clips(tmp_path_factory):
++    directory = tmp_path_factory.mktemp("hdr-preservation")
++    result = {}
++    for transfer in ["bt709", "smpte2084", "arib-std-b67"]:
++        path = directory / (transfer + ".mp4")
++        options = "log-level=error:pools=1:frame-threads=1:repeat-headers=1"
++        if transfer == "smpte2084":
++            options += ":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)"
++            options += ":max-cll=1000,400"
++        command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=192x128:rate=24",
++                   "-frames:v", "12", "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-x265-params", options,
++                   "-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", transfer,
++                   "-color_range", "tv", str(path)]
++        subprocess.run(command, check=True, capture_output=True)
++        result[transfer] = path
++    return result
++
++
++def probe(path):
++    return json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
++        "-show_streams", "-show_frames", "-of", "json", str(path)], text=True))
++
++
++def raw_planes(path):
++    metadata = probe(path)["streams"][0]
++    width, height = metadata["width"], metadata["height"]
++    assert metadata["pix_fmt"] == "yuv420p10le"
++    raw = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-pix_fmt", "yuv420p10le",
++                                   "-f", "rawvideo", "-"])
++    values = torch.frombuffer(bytearray(raw), dtype=torch.uint16).to(torch.float32)
++    y_size, uv_size = width * height, ((width + 1) // 2) * ((height + 1) // 2)
++    frames = values.reshape(-1, y_size + 2 * uv_size)
++    return (frames[:, :y_size].reshape(-1, height, width),
++            frames[:, y_size:y_size + uv_size].reshape(-1, (height + 1) // 2, (width + 1) // 2),
++            frames[:, y_size + uv_size:].reshape(-1, (height + 1) // 2, (width + 1) // 2))
++
++
++@pytest.mark.parametrize("transfer", ["bt709", "smpte2084", "arib-std-b67"])
++@pytest.mark.parametrize("size", [None, (144, 256)])
++def test_ten_bit_transcode_and_hdr_preservation(hdr_clips, tmp_path, transfer, size):
++    source = hdr_clips[transfer]
++    destination = tmp_path / "preserved.mkv"
++    result = transcode_video(source, destination, device=DEVICE, codec="hevc_vaapi", size=size, qp=18)
++    assert result.num_frames == 12
++    assert result.forwarded_frames == (12 if size is None else 0)
++    assert result.resized_frames == (0 if size is None else 12)
++    original, encoded = probe(source), probe(destination)
++    for field in ["color_space", "color_transfer", "color_primaries", "color_range", "pix_fmt"]:
++        assert encoded["streams"][0][field] == original["streams"][0][field]
++    assert encoded["streams"][0]["profile"] == "Main 10"
++    assert len(encoded["frames"]) == 12
++    for index, frame in enumerate(encoded["frames"]):
++        assert abs(float(frame["pts_time"]) - index / 24) < 0.0011
++    if transfer == "smpte2084":
++        expected = {item["side_data_type"]: item for item in original["frames"][0]["side_data_list"]
++                    if item["side_data_type"] in {"Mastering display metadata", "Content light level metadata"}}
++        actual = {item["side_data_type"]: item for item in encoded["frames"][0]["side_data_list"]}
++        assert len(expected) == 2
++        for kind, metadata in expected.items():
++            assert actual[kind] == metadata
++    reference, actual = raw_planes(source), raw_planes(destination)
++    for expected, decoded in zip(reference, actual):
++        if size is not None:
++            target = size if expected.shape[1:] == reference[0].shape[1:] else (size[0] // 2, size[1] // 2)
++            expected = F.interpolate(expected.unsqueeze(1), size=target, mode="bilinear",
++                                     align_corners=False, antialias=True)[:, 0].round()
++        assert expected.shape == decoded.shape
++        mse = ((expected - decoded) ** 2).mean().item()
++        assert mse == 0 or 10 * __import__("math").log10(1023 ** 2 / mse) > 32
++
++
++def test_ten_bit_sdr_h264_rejected(clips, tmp_path):
++    source, _ = clips(192, 128)
++    destination = tmp_path / "unsupported.mkv"
++    with pytest.raises(RuntimeError, match="10-bit-capable"):
++        transcode_video(source, destination, device=DEVICE, codec="h264_vaapi")
++    assert not destination.exists()
++
++
++@pytest.mark.parametrize("width,height", [(128, 128), (129, 128), (128, 129), (129, 129)])
++def test_odd_p010_transcode_planes(clips, tmp_path, width, height):
++    source, planes = clips(width, height)
++    destination = tmp_path / "odd-p010.mkv"
++    result = transcode_video(source, destination, device=DEVICE, codec="hevc_vaapi", size=(128, 192), qp=8)
++    assert result.num_frames == result.resized_frames == 12
++    actual = raw_planes(destination)
++    for component, decoded in enumerate(actual):
++        expected = torch.stack([frame[component] for frame in planes]).to(torch.float32)
++        target = (128, 192) if component == 0 else (64, 96)
++        expected = F.interpolate(expected.unsqueeze(1), size=target, mode="bilinear",
++                                 align_corners=False, antialias=True)[:, 0].round()
++        mse = ((expected - decoded) ** 2).mean().item()
++        assert mse == 0 or 10 * __import__("math").log10(1023 ** 2 / mse) > 32
++
++
++def test_ten_bit_av1_sdr(hdr_clips, tmp_path):
++    if torch.cuda.get_device_properties(DEVICE).gcnArchName.startswith("gfx90a"):
++        pytest.skip("AV1 hardware encoding is unsupported on the tested MI210")
++    source = hdr_clips["bt709"]
++    destination = tmp_path / "av1-p010.mkv"
++    result = transcode_video(source, destination, device=DEVICE, codec="av1_vaapi", qp=18)
++    metadata = probe(destination)
++    assert result.num_frames == result.forwarded_frames == 12
++    assert metadata["streams"][0]["pix_fmt"] == "yuv420p10le"
++    assert len(metadata["frames"]) == 12
++    for expected, actual in zip(raw_planes(source), raw_planes(destination)):
++        mse = ((expected - actual) ** 2).mean().item()
++        assert mse == 0 or 10 * __import__("math").log10(1023 ** 2 / mse) > 32
+diff --git a/test/test_vaapi_hip_transcode.py b/test/test_vaapi_hip_transcode.py
+index e8678c1..d60c20f 100644
+--- a/test/test_vaapi_hip_transcode.py
++++ b/test/test_vaapi_hip_transcode.py
+@@ -226,9 +226,9 @@ def test_long_stream_and_delayed_encoder_frames(tmp_path):
+     assert_output(source, destination, frames=160)
+ 
+ 
+-def test_p010_rejected(tmp_path):
++def test_hdr_h264_rejected(tmp_path):
+     destination = tmp_path / "p010.mkv"
+-    with pytest.raises(RuntimeError, match="NV12 only"):
++    with pytest.raises(RuntimeError, match="HDR preservation"):
+         transcode_video(ROOT / "test/resources/testsrc2_hdr.mp4", destination, device=DEVICE)
+     assert not destination.exists()
+ 
+diff --git a/tools/vaapi/README.md b/tools/vaapi/README.md
+index 6c522b3..d932424 100644
+--- a/tools/vaapi/README.md
++++ b/tools/vaapi/README.md
+@@ -1,3 +1,13 @@
++# Current VAAPI/HIP capabilities
++
++The sections below retain the development stages and their original evidence.
++The latest format extension adds P010 decoding, uint8/float32/auto tensor output,
++high-precision RGB resizing and 10-bit direct transcoding. HDR preservation is
++supported for HEVC P010 BT2020 nonconstant-luminance with PQ or HLG. HDR10 static
++mastering-display/content-light metadata is preserved. Explicit HDR linearization
++and SDR rendering tensor functions are documented in the final format section.
++The original baseline descriptions below apply to their specific stages.
++
+ # Experimental VAAPI baseline
+ 
+ Base: TorchCodec 31c3b0bd65d4950eb6df854b77ecf944cf873f8b.
+@@ -398,3 +408,120 @@ in the TorchCodec API. A general raw-frame Python encoder API could be useful
+ later; this change exposes a focused file-to-file wrapper rather than exporting
+ unsafe AVFrame handles to callers. Audio is rejected by default to avoid silent
+ loss, instead of pretending to support an unimplemented multi-stream pipeline.
++
++
++## P010 precision and HDR preservation extension
++
++```python
++from torchcodec.decoders import VideoDecoder, set_cuda_backend
++from torchcodec.encoders import transcode_video
++
++with set_cuda_backend("vaapi_hip"):
++    decoder = VideoDecoder("ten-bit.webm", device="cuda:0", output_dtype="auto")
++frame = decoder.get_frame_at(0)
++print(frame.data.dtype)  # float32 for a 10-bit source
++print(decoder.metadata.color_transfer_characteristic)
++
++transcode_video("hdr.mp4", "preserved.mkv", device="cuda:0", codec="hevc_vaapi")
++```
++
++P010 stores 10-bit samples in the high bits of two-byte words. Export/import
++checks validate P010/R16/GR1616 formats, modifier, offset/pitch alignment and full
++visible plane bounds. Conversion reuses the shared upstream P016 kernels with
++six-bit storage shift. Mixed input/output sample types permit uint8 output without
++reinterpreting byte strides. Float32 and auto high-depth output use uint16 RGB
++staging and final normalization by 65535; no uint8 intermediate discards precision.
++NV12 also accepts explicit float32. Existing NV12 uint8 colour tolerances remain.
++
++RGB16 resizing uses the same antialiased separable plane algorithm. Direct P010
++Y/UV resizing quantizes after the final pass to 10-bit samples with six zero low
++bits, avoiding cumulative pass quantization. Odd source dimensions and all four
++small width/height parity combinations are tested. Encoders still require valid
++even/aligned output sizes; there is no silent padding or implicit bit-depth change.
++P010 transcoding uses HEVC on both GPUs and AV1 SDR on W7900. H264 is rejected.
++Standalone RGB tensor encoding remains uint8/NV12 in this extension.
++
++Normalized RGB from PQ/HLG input is still transfer-encoded RGB, with primaries and
++transfer identified by decoder metadata. It is not display-linear light and is
++not tone-mapped SDR. This extension preserves HDR through supported HEVC direct
++transcoding, including static mastering-display/content-light frame side data.
++HDR paths require P010, BT2020 nonconstant-luminance and PQ/HLG; dynamic HDR/Dolby
++Vision side data is rejected. High-precision BT2020 constant-luminance RGB conversion
++is rejected because its inverse is not the nonconstant-luminance matrix.
++Explicit HDR linearization and tone-mapping tensor APIs are documented below.
++
++Precision tests generate deterministic lossless 10-bit VP9 Profile2 inputs and
++prove software-decoded raw samples match the input. Independent CPU equations
++check full/limited BT601, BT709 and BT2020 nonconstant-luminance conversion, seeking,
++repeated batches, layouts, resize and lifetime. Gray ramps retain over 800 levels.
++The reused GPU kernel has 2x2 chroma sampling; CPU swscale bicubic RGB output at
++chroma edges is a different operation. No pixel-identical CPU float RGB claim is
++made. Existing uint8 regression tolerances were not relaxed.
++
++HEVC SDR/PQ/HLG forwarding and resizing preserve 10-bit decoded format, timing and
++colour tags. HDR10 mastering-display/content-light metadata compares exactly after
++encoding. Independent CPU Y/UV resizing plus decoded-code PSNR checks the lossy
++roundtrip. Native RGB16/P010 plane tests cover odd sample pitches, allocations and
++padding guards and verify low-bit alignment. Unsupported AV1 skips on MI210.
++
++Benchmarks use synthetic VP9 Profile2 at 720p even/odd, 1080p and 4K, float32 RGB
++output on the selected GPU: software decode plus copy, staged VAAPI, direct HIP.
++They time sequential steady-state decode/conversion/output after warmup, with GPU
++synchronization. Decoder construction and first imports are excluded. Three
++randomized repeats retain min/max variation; no CPU RGB pixel-equivalence or
++comparison to the earlier uint8 res_1 throughput is implied by this different
++bit-depth/dtype workload. Exact commands, raw timing and hashes are saved in work.
++
++### Format alternatives considered
++
++Downloading P010 and delegating to CPU conversion would preserve precision but
++add host pixel transfers; it remains the staged comparison path. Duplicating a
++10-bit colour algorithm was unnecessary because the existing shared P016 kernels
++already apply bit shifts and the common colour matrix. Treating every 10-bit file
++as HDR or automatically tone-mapping would silently change SDR or HDR semantics.
++Preserve coded values and metadata, with separate explicit colour operations.
++
++
++### Explicit HDR tensor interpretation and SDR rendering
++
++```python
++from torchcodec.transforms import hdr_to_linear, hdr_to_sdr
++
++linear_nits = hdr_to_linear(
++    frame.data, transfer=decoder.metadata.color_transfer_characteristic,
++    color_primaries=decoder.metadata.color_primaries)  # PQ; HLG also needs peak_nits
++sdr = hdr_to_sdr(
++    frame.data, transfer=decoder.metadata.color_transfer_characteristic,
++    color_primaries=decoder.metadata.color_primaries,
++    source_peak_nits=1000, target_peak_nits=100, output_dtype=torch.uint8)
++```
++
++These are explicit functions on CHW/HWC tensors or batches, not implicit decoder
++filters. Float32 decoder output is recommended. hdr_to_linear applies the PQ EOTF
++or HLG inverse OETF plus luminance-dependent reference OOTF, yielding BT2020
++RGB display-linear cd/m2. HLG requires an explicit nominal display peak; PQ is
++absolute and rejects that display-peak parameter. HLG uses BT2100-3 system gamma,
++including its extended-range expression outside 400..2000 nits, and zero black.
++
++hdr_to_sdr uses explicitly selected source/target peaks, an extended Reinhard
++luminance curve and a D65 BT2020-to-BT709 matrix. Out-of-gamut values are clipped;
++this is not perceptual gamut compression. BT709 OETF produces full-range SDR RGB,
++with float32, float16 or rounded uint8 output. Float16 inputs are computed in
++float32. No peak or HDR interpretation is inferred from dtype or unknown metadata.
++Use BT709 tags and discard HDR display metadata when encoding this SDR tensor;
++existing tensor encoding defaults provide that behavior. Automatic HDR-to-SDR
++file transcoding is not added; the user explicitly connects decoded tensors,
++rendering and the existing encoder API.
++
++Pixel arrays remain on the input CPU/GPU device. This first implementation uses
++standard tensor operations and scalar input validation synchronizes GPU work;
++it is not a fused kernel or asynchronously overlapped pipeline. Reference checks
++cover physical PQ anchors, HLG coloured OOTF ratios and peak regimes, independent
++chromaticity-derived gamut matrices, black/white/monotonicity, layouts/dtypes and
++invalid inputs. Integration tests decode PQ/HLG, explicitly render on GPU and
++encode BT709 SDR on both GPUs without retaining HDR tags.
++
++References: ITU-R BT.2100-3 Tables4/5 and Note5f; Khronos DataFormat1.4 sections
++13.5/13.6 describe the transfer formulas. Inputs are bounded normalized RGB;
++extended production headroom, negative PLUGE, nonzero HLG display black, dynamic
++HDR and perceptual gamut/tone-mapping alternatives remain unsupported.
