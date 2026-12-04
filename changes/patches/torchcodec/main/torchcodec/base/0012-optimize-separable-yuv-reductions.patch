@@ -1,0 +1,318 @@
+From 30b3fb2e0dbc50033806cfd1a0f7a95ba1819354 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Fri, 4 Dec 2026 13:06:17 -0800
+Subject: [PATCH] Optimize substantial direct YUV
+ reductions
+
+- Replace nested triangle sampling with separable
+  float passes for substantial axis-aligned YUV
+  reductions. Keep inverse coordinates, chroma
+  phases and truncated-edge normalization.
+- Round once per transform, including valid P010
+  high-bit quantization. Float reassociation may
+  change one code value versus the direct sampler;
+  this is not bit-identical output for reductions.
+- Retain the original sampler for constant border,
+  rotation, crop, small planes and weak reductions.
+  Require both scales>=2, their product>=8 and
+  input plane area>=16384. Twofold reductions
+  regressed on W7900 in the ungated experiment.
+- Share float scratch between Y/UV on the current
+  stream; retain it through the existing wait.
+  No host pixel staging or extra synchronization.
+  Keep legacy size-only and RGB paths unchanged.
+- Add nine independent CPU-reference integration
+  cases: NV12/P010 strong reductions across odd/
+  even dimensions and odd-origin crop/rotation.
+- Validate518 W7900/514 MI210 cases;4 unsupported
+  AV1 skips on MI210.59 CPU regressions pass.
+  All6 FFmpeg variants build; runtime6.1.1 only.
+- Native probes cover1096 cases on both GPUs;
+  eligible output differs by at most one code,
+  fallback output is exact. Pitches, edge support,
+  P010 low bits and row padding are checked.
+- Final4K-to-128 luma kernel batches are6.24x
+  faster on W7900 and3.17x on MI210. Kernel times
+  exclude allocation, decode, encode and file IO.
+- The160 paired end-to-end transcode measurements
+  average only0.20% faster. Faster GPU sampling
+  does not imply equivalent application FPS gain.
+- Preserve exact source/wheels, tests, raw timings
+  and reproductions in res_10. Earlier512-size
+  exploratory measurements are labeled separately.
+- Reserve0011 for the asynchronous experiment;
+  export this stable-branch change as patch0012.
+  No asynchronous code is included here.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ src/torchcodec/_core/GpuResize.h              |  7 +-
+ src/torchcodec/_core/GpuResize.hip            | 81 ++++++++++++++++++-
+ .../_core/VaapiHipDeviceInterface.cpp         | 12 ++-
+ test/test_vaapi_hip_yuv_reduction.py          | 72 +++++++++++++++++
+ tools/vaapi/README.md                         | 28 +++++++
+ 5 files changed, 195 insertions(+), 5 deletions(-)
+ create mode 100644 test/test_vaapi_hip_yuv_reduction.py
+
+diff --git a/src/torchcodec/_core/GpuResize.h b/src/torchcodec/_core/GpuResize.h
+index 291212e..5f2236d 100644
+--- a/src/torchcodec/_core/GpuResize.h
++++ b/src/torchcodec/_core/GpuResize.h
+@@ -32,5 +32,10 @@ void launch_geometry_plane(
+     const uint8_t* input, uint8_t* output, int sample_bytes, int bit_shift,
+     int source_width, int source_height, int output_width, int output_height,
+     int channels, int64_t input_pitch, int64_t output_pitch,
+-    PlaneGeometry geometry, float border_value, hipStream_t stream);
++    PlaneGeometry geometry, float border_value, hipStream_t stream, float* scratch = nullptr);
++// Large axis-aligned reductions can use two passes without intermediate rounding.
++// Skip small planes and weak reductions where extra launch/scratch costs dominate.
++// When true, scratch needs source_height * output_width * channels floats.
++// A null scratch pointer retains the direct sampler for all geometries.
++bool use_separable_geometry(int source_width, int source_height, PlaneGeometry geometry);
+ } // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/GpuResize.hip b/src/torchcodec/_core/GpuResize.hip
+index aeb6125..6bfbd4c 100644
+--- a/src/torchcodec/_core/GpuResize.hip
++++ b/src/torchcodec/_core/GpuResize.hip
+@@ -141,16 +141,93 @@ __global__ void geometry_plane_kernel(
+     line[int64_t(x) * channels + channel] = static_cast<T>(code * step);
+   }
+ }
++// Geometry uses sample-center offsets rather than the size-only half-pixel
++// formula. In particular, UV offsets must not be derived from rounded UV sizes.
++template <typename T>
++__global__ void geometry_horizontal(const T* input, float* scratch,
++    int source_width, int source_height, int output_width, int channels, int64_t input_pitch, PlaneGeometry g) {
++  int64_t component = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
++  int row = blockIdx.y * blockDim.y + threadIdx.y;
++  if (component >= int64_t(output_width) * channels || row >= source_height) {
++    return;
++  }
++  int x = component / channels, channel = component % channels;
++  float center = g.xx * x + g.x0, support = fabsf(g.xx);
++  int first = max(0, int(floorf(center - support)) + 1);
++  int last = min(source_width, int(ceilf(center + support)));
++  const auto* line = reinterpret_cast<const T*>(reinterpret_cast<const uint8_t*>(input) + int64_t(row) * input_pitch);
++  float total = 0.0f, weights = 0.0f;
++  for (int ix = first; ix < last; ++ix) {
++    float weight = fmaxf(0.0f, 1.0f - fabsf((ix - center) / support));
++    total += weight * line[int64_t(ix) * channels + channel];
++    weights += weight;
++  }
++  scratch[int64_t(row) * output_width * channels + component] = weights > 0 ? total / weights : 0.0f;
++}
++
++template <typename T>
++__global__ void geometry_vertical(const float* scratch, T* output, int bit_shift,
++    int source_width, int source_height, int output_width, int output_height, int channels, int64_t output_pitch,
++    PlaneGeometry g, float border_value) {
++  int64_t component = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
++  int y = blockIdx.y * blockDim.y + threadIdx.y;
++  if (component >= int64_t(output_width) * channels || y >= output_height) {
++    return;
++  }
++  float center = g.yy * y + g.y0, support = fabsf(g.yy);
++  int first = max(0, int(floorf(center - support)) + 1);
++  int last = min(source_height, int(ceilf(center + support)));
++  float total = 0.0f, weights = 0.0f;
++  for (int iy = first; iy < last; ++iy) {
++    float weight = fmaxf(0.0f, 1.0f - fabsf((iy - center) / support));
++    total += weight * scratch[int64_t(iy) * output_width * channels + component];
++    weights += weight;
++  }
++  // Empty horizontal support must agree with the direct sampler's border rule.
++  int x = component / channels;
++  float cx = g.xx * x + g.x0;
++  bool overlap = cx + fabsf(g.xx) > 0 && cx - fabsf(g.xx) < source_width - 1;
++  float value = weights > 0 && overlap ? total / weights : border_value;
++  float step = float(1u << bit_shift);
++  constexpr unsigned maximum = sizeof(T) == 1 ? 255 : 65535;
++  float code = fminf(float(maximum >> bit_shift), fmaxf(0.0f, floorf(value / step + 0.5f)));
++  auto* line = reinterpret_cast<T*>(reinterpret_cast<uint8_t*>(output) + int64_t(y) * output_pitch);
++  line[component] = static_cast<T>(code * step);
++}
+ } // namespace
+ 
++bool use_separable_geometry(int source_width, int source_height, PlaneGeometry geometry) {
++  bool ret = !geometry.constant_border && geometry.xy == 0 && geometry.yx == 0 &&
++      geometry.xx >= 2.0f && geometry.yy >= 2.0f && geometry.xx * geometry.yy >= 8.0f &&
++      int64_t(source_width) * source_height >= 16384;
++  return ret;
++}
++
+ void launch_geometry_plane(
+     const uint8_t* input, uint8_t* output, int sample_bytes, int bit_shift,
+     int source_width, int source_height, int output_width, int output_height,
+     int channels, int64_t input_pitch, int64_t output_pitch,
+-    PlaneGeometry geometry, float border_value, hipStream_t stream) {
++    PlaneGeometry geometry, float border_value, hipStream_t stream, float* scratch) {
+   dim3 block(16, 8);
+   dim3 grid((output_width + block.x - 1) / block.x, (output_height + block.y - 1) / block.y);
+-  if (sample_bytes == 2) {
++  if (scratch && use_separable_geometry(source_width, source_height, geometry)) {
++    dim3 separable_block(32, 8);
++    dim3 horizontal_grid((int64_t(output_width) * channels + separable_block.x - 1) / separable_block.x,
++        (source_height + separable_block.y - 1) / separable_block.y);
++    dim3 vertical_grid(horizontal_grid.x, (output_height + separable_block.y - 1) / separable_block.y);
++    if (sample_bytes == 2) {
++      geometry_horizontal<<<horizontal_grid, separable_block, 0, stream>>>(reinterpret_cast<const uint16_t*>(input),
++          scratch, source_width, source_height, output_width, channels, input_pitch, geometry);
++      geometry_vertical<<<vertical_grid, separable_block, 0, stream>>>(scratch, reinterpret_cast<uint16_t*>(output),
++          bit_shift, source_width, source_height, output_width, output_height, channels, output_pitch,
++          geometry, border_value);
++    } else {
++      geometry_horizontal<<<horizontal_grid, separable_block, 0, stream>>>(input, scratch,
++          source_width, source_height, output_width, channels, input_pitch, geometry);
++      geometry_vertical<<<vertical_grid, separable_block, 0, stream>>>(scratch, output, bit_shift,
++          source_width, source_height, output_width, output_height, channels, output_pitch, geometry, border_value);
++    }
++  } else if (sample_bytes == 2) {
+     geometry_plane_kernel<<<grid, block, 0, stream>>>(reinterpret_cast<const uint16_t*>(input),
+         reinterpret_cast<uint16_t*>(output), bit_shift, source_width, source_height,
+         output_width, output_height, channels, input_pitch, output_pitch, geometry, border_value);
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+index 74da88f..33a3418 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+@@ -735,11 +735,19 @@ UniqueAVFrame VaapiHipDeviceInterface::prepare_hardware_frame_for_encoding(
+         PlaneGeometry uv = g;
+         uv.x0 = (g.xx * chroma_x + g.xy * chroma_y + g.x0 - chroma_x) / 2;
+         uv.y0 = (g.yx * chroma_x + g.yy * chroma_y + g.y0 - chroma_y) / 2;
++        float* geometry_scratch = nullptr;
++        if (use_separable_geometry(current_width, current_height, g)) {
++          int64_t elements = std::max(int64_t(current_height) * dims.width,
++              int64_t((current_height + 1) / 2) * ((dims.width + 1) / 2) * 2);
++          temporaries.push_back(torch::stable::empty({elements}, kStableFloat32, std::nullopt, device_));
++          geometry_scratch = static_cast<float*>(temporaries.back().mutable_data_ptr());
++        }
+         launch_geometry_plane(data[0], target[0], bytes, shift, current_width, current_height,
+-            dims.width, dims.height, 1, pitches[0], target_pitches[0], g, black, stream);
++            dims.width, dims.height, 1, pitches[0], target_pitches[0], g, black, stream, geometry_scratch);
+         check_hip(hipGetLastError());
+         launch_geometry_plane(data[1], target[1], bytes, shift, (current_width + 1) / 2, (current_height + 1) / 2,
+-            (dims.width + 1) / 2, (dims.height + 1) / 2, 2, pitches[1], target_pitches[1], uv, neutral, stream);
++            (dims.width + 1) / 2, (dims.height + 1) / 2, 2, pitches[1], target_pitches[1],
++            uv, neutral, stream, geometry_scratch);
+         check_hip(hipGetLastError());
+         data = target; pitches = target_pitches;
+         current_width = dims.width; current_height = dims.height;
+diff --git a/test/test_vaapi_hip_yuv_reduction.py b/test/test_vaapi_hip_yuv_reduction.py
+new file mode 100644
+index 0000000..801a648
+--- /dev/null
++++ b/test/test_vaapi_hip_yuv_reduction.py
+@@ -0,0 +1,72 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""Antialiased YUV reductions checked against independent float64 CPU matrices."""
++import os
++import subprocess
++
++import pytest
++import torch
++from torchcodec.encoders import transcode_video
++from torchcodec.transforms import Crop, Resize, Rotate
++from .test_vaapi_hip_formats import clips  # noqa: F401
++from .test_vaapi_hip_transcode_geometry import assert_yuv_close, crop_reference, output_planes, rotate_reference
++
++pytestmark = pytest.mark.skipif(not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test")
++DEVICE = os.environ.get("TORCHCODEC_HIP_TEST_DEVICE", "cuda:0")
++
++
++def triangle_matrix(source, destination, scale, offset):
++    centers = torch.arange(destination, dtype=torch.float64) * scale + offset
++    distance = (torch.arange(source, dtype=torch.float64)[None] - centers[:, None]).abs()
++    weights = (1 - distance / max(1, abs(scale))).clamp_min(0)
++    ret = weights / weights.sum(1, keepdim=True)
++    return ret
++
++
++def resize_reference(planes, width, height, output_width, output_height):
++    sx, sy = width / output_width, height / output_height
++    result = []
++    for index, plane in enumerate(planes):
++        ow, oh = (output_width, output_height) if index == 0 else (output_width // 2, output_height // 2)
++        ox, oy = ((sx - 1) / 2, (sy - 1) / 2) if index == 0 else ((sx - 1) / 4, (sy - 1) / 2)
++        wx = triangle_matrix(plane.shape[-1], ow, sx, ox)
++        wy = triangle_matrix(plane.shape[-2], oh, sy, oy)
++        result.append((wy @ plane @ wx.T + .5).floor())
++    ret = tuple(result)
++    return ret
++
++
++@pytest.mark.parametrize("width,height", [(1024, 768), (1025, 768), (1024, 769), (1025, 769)])
++@pytest.mark.parametrize("depth", [8, 10])
++def test_strong_reduction_all_parities(clips, tmp_path, width, height, depth):
++    source, raw = clips(width, height, colour=True)
++    if depth == 8:
++        raw = [tuple(p // 4 for p in frame) for frame in raw]
++        data, source = tmp_path / "source.yuv", tmp_path / "source.webm"
++        data.write_bytes(b"".join(p.to(torch.uint8).numpy().tobytes() for frame in raw for p in frame))
++        subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "yuv420p",
++                        "-video_size", f"{width}x{height}", "-framerate", "24", "-i", str(data),
++                        "-c:v", "libvpx-vp9", "-lossless", "1", "-cpu-used", "8", "-threads", "2",
++                        "-color_range", "tv", "-colorspace", "bt709", str(source)], check=True, capture_output=True)
++    expected = (torch.stack([f[0] for f in raw])[:, None].double(),
++                torch.stack([torch.stack(f[1:]) for f in raw]).double())
++    side = 128 if depth == 8 else 256
++    expected = resize_reference(expected, width, height, side, side)
++    output = tmp_path / "reduction.mkv"
++    result = transcode_video(source, output, device=DEVICE, codec="h264_vaapi" if depth == 8 else "hevc_vaapi",
++                             qp=1, transforms=[Resize((side, side))])
++    assert result.processed_frames == result.num_frames == 12
++    assert_yuv_close(output_planes(output, side, side, depth), expected, maximum=(1 << depth) - 1)
++
++
++def test_odd_origin_rotation_then_reduction(clips, tmp_path):
++    source, raw = clips(1280, 720, colour=True)
++    planes = (torch.stack([f[0] for f in raw])[:, None].double(),
++              torch.stack([torch.stack(f[1:]) for f in raw]).double())
++    expected = rotate_reference(crop_reference(planes, 1, 3, 710, 1276), 90)
++    expected = resize_reference(expected, 710, 1276, 256, 256)
++    output = tmp_path / "crop-rotate-reduce.mkv"
++    transcode_video(source, output, device=DEVICE, codec="hevc_vaapi", qp=1,
++                    transforms=[Crop((710, 1276), top=1, left=3), Rotate(90), Resize((256, 256))])
++    assert_yuv_close(output_planes(output, 256, 256), expected)
+diff --git a/tools/vaapi/README.md b/tools/vaapi/README.md
+index eb732d3..1b6c5f6 100644
+--- a/tools/vaapi/README.md
++++ b/tools/vaapi/README.md
+@@ -765,3 +765,31 @@ Audio conversion, gap filling and silence trimming are never implicit.
+ Runtime validation uses the isolated `torchcodec_streams_dev/work/test-venv`,
+ FFmpeg6.1.1, W7900/gfx1100 and MI210/gfx90a. Existing HEVC/AV1 alignment and HDR
+ restrictions remain. Asynchronous pipelining is a separate subsequent stage.
++
++
++## Separable YUV reduction optimization
++
++Direct Y/UV transforms use a float intermediate for substantial axis-aligned
++reductions. The inverse coordinates, chroma offsets, widened triangle filter and
++truncated-edge normalization retain the general sampler's mathematical rule.
++There is no integer quantization between passes; NV12/P010 quantize once per
++transform. Floating-point reassociation can change a sample by one code value
++versus the former nested sampler. This is not a bit-identical-output guarantee.
++
++Dispatch requires both source/output scale factors at least2, their product at
++least8, and at least16384 samples in the input plane. Small planes, weak reductions,
++constant borders, rotations and crops keep the direct sampler. A missing scratch
++buffer also retains that fallback. Geometry stages remain ordered; no filters,
++chroma phases or intermediate rounding are fused away. Decoder RGB resizing and
++the legacy size-only YUV resize are unchanged. No asynchronous worker is added.
++
++The float scratch is shared sequentially by luma and UV, retained until the existing
++HIP stream synchronization finishes. One4K-to-512 stage uses about4.4MB of scratch;
++there is no host pixel staging or extra stream synchronization.
++
++Validated on W7900/gfx1100 and MI210/gfx90a with FFmpeg6.1.1. GPU kernel timings
++improve for substantial reductions, but160 paired end-to-end transcode timings
++average only about0.2% faster. Decode/surface/encode work still limits these cases;
++do not present kernel speedups as equivalent application throughput speedups.
++Full results, before/after wheels, exact code, tests and reproductions are in
++`/home/butler/rcb_ai_wsp_torchcodec/torchcodec_tests/res_10`.
+-- 
+2.43.0
+
