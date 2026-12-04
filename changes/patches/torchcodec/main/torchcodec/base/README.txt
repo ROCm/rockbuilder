@@ -1,0 +1,113 @@
+Rockbuilder TorchCodec nightly patch integration
+
+Rockbuilder selects this directory automatically from APP_NAME=torchcodec and
+APP_VERSION=main in apps/torchcodec_nightly.cfg and applies *.patch with git am
+in filename order during source checkout. This mail-formatted copy preserves
+all source hunks of the res_1 raw diff byte-for-byte after mail extraction.
+No prototype commits or source checkouts were modified to produce this file.
+
+Application validated on nightly 5d9dc35 using an isolated Git index, including
+added files. No build on this newer revision was performed. Implementation and
+benchmark validation used upstream 31c3b0b. The res_1 archive remains unchanged.
+
+Both backends default OFF. Enabling requires ENABLE_VAAPI=ON, or
+ENABLE_VAAPI_HIP=ON (also enables VAAPI), with ENABLE_CUDA=0 for HIP.
+The existing nightly build configuration is unchanged. See tools/vaapi/README.md
+added by the patch for dependencies, flags and usage. The tested build wrapper
+is archived under torchcodec_tests/res_1/build/.
+
+Original archived documentation follows. Raw-diff instructions below refer to
+the res_1 archive, not this mail-formatted Rockbuilder copy.
+
+TorchCodec source changes used for res_1
+
+Upstream repository:https://github.com/pytorch/torchcodec.git
+Exact base commit:31c3b0bd65d4950eb6df854b77ecf944cf873f8b
+Patch order:series contains one cumulative patch.
+
+0001-add-vaapi-hip-and-odd-dimension-support.patch
+
+This is a complete git diff against the upstream base, not a git-format-patch
+commit series. It captures all19 staged/uncommitted files used by this prototype.
+Apply once with git apply, not git am. No commits were created for this snapshot.
+
+Implemented changes
+1. ENABLE_VAAPI and device_variant="vaapi": FFmpeg VAAPI hardware decoding with
+   an explicit DRM render node, hardware-frame download, lossless NV12->YUV420P
+   layout normalization, existing CPU colour conversion/transforms, and optional
+   RGB tensor copy to a ROCm GPU. No silent software-decoding fallback.
+2. ENABLE_VAAPI_HIP and device_variant="vaapi_hip": linear VAAPI surfaces exported
+   as DRM PRIME/DMA-BUF objects, cached HIP external-memory imports, same-physical-
+   GPU validation, plane/modifier/bounds validation, and HIP colour conversion
+   directly into a PyTorch tensor on its current stream. Includes synchronization,
+   surface-pool lifetime management, resource cleanup and public backend selection.
+3. Shared colour-matrix code extracted from CUDA-only helpers; existing kernels
+   compile through HIP. Safe scalar handling covers partial blocks and odd row strides.
+4. Odd-height HIP chroma interpolation matches FFmpeg's geometry-dependent scaler:
+   vertical bicubic chroma, plus horizontal interpolation when width is also odd.
+   Sparse coefficient tables are generated once per resolution with public swscale
+   on synthetic basis signals, then cached on GPU. Actual decoded pixels stay on
+   GPU. Coefficient precision, boundary behavior and RGB quantization are preserved.
+5. CMake/environment toggles, required HIP/libva headers, integration tests,
+   benchmark/probe tools and design/build documentation accompany the implementation.
+
+The optimized backend in this snapshot supports NV12,uint8 output without resizing
+or transforms. P010/HDR and other output dtypes use the staged path where supported.
+Top/left cropping is rejected. Hardware codec size limits apply. Odd widths/heights
+are supported and tested. The CPU reference colour tolerance remains two uint8
+levels, unchanged; no tolerance relaxation was used to pass the new cases.
+NVIDIA CUDA compilation was not available for validation. Tested hardware:gfx1100/gfx90a.
+
+Apply to a separate checkout at the base commit:
+  git -C /path/to/torchcodec apply --check \
+    /home/butler/rcb_ai_wsp_torchcodec/torchcodec_tests/res_1/patches/0001-add-vaapi-hip-and-odd-dimension-support.patch
+  git -C /path/to/torchcodec apply \
+    /home/butler/rcb_ai_wsp_torchcodec/torchcodec_tests/res_1/patches/0001-add-vaapi-hip-and-odd-dimension-support.patch
+
+validation.txt records successful application against the exact upstream affected
+files and byte-for-byte equality with all19 saved source files. The source overlay
+and original tools/vaapi/README.md retain the full implementation/design rationale.
+The build wrapper under../build/ records the exact original SDK/build flags; its
+checkout/venv paths must be adapted when building a different checkout.
+
+These are the TorchCodec changes used for this version. Earlier TheRock,FlyDSL
+and torchvision build-environment fixes are separate infrastructure changes,
+not extra patches to apply on top of this TorchCodec source tree.
+
+
+Second patch: 0002-add-antialiased-hip-resizing.patch
+
+Adds GPU antialiased bilinear Resize through the public decoder transform API.
+The shared plane primitive supports luma, UV and RGB with byte pitches; the
+current decoder uses full-resolution GPU RGB conversion followed by GPU resize.
+54 new resize integration cases per GPU and 36 independent plane cases pass.
+Cropping, rotation, automatic aspect-ratio policies and encoding remain pending.
+The full two-patch series applies to nightly 5d9dc35; runtime tests used 31c3b0b.
+See torchcodec_tests/res_2/ for reproducible results and the tested wheel.
+
+
+Third patch: 0003-add-direct-hip-vaapi-encoding.patch
+
+Adds direct GPU RGB-to-NV12 plus VAAPI encoding through explicit codec names
+in the existing VideoEncoder/streaming Encoder API. H264/HEVC validated on both
+GPUs, AV1 on gfx1100. Pixel data stays on GPU; compressed bytes are CPU output.
+Includes safe empty-session handling and explicit HEVC/AV1 dimension restrictions
+for the reproduced installed-stack display-cropping problem, not a proven kernel bug.
+275 GPU integration cases and 10 selected CPU cases pass; one unsupported AV1
+case is skipped on gfx90a. Results, tested wheel and reproductions: torchcodec_tests/res_3/.
+All three patches apply to nightly 5d9dc35; runtime tests use base 31c3b0b.
+
+
+Fourth patch: 0004-add-direct-gpu-transcoding.patch
+
+Adds encoders.transcode_video for a selected progressive SDR video stream.
+Shares decoder VA display/frame references for unchanged geometry; optional HIP
+resize operates directly on Y/UV planes into an encoder pool on the same display.
+No RGB roundtrip or host pixel staging. Sharing context references does not copy
+pixels; VA surface IDs are local to a display context. Synchronization remains.
+Preserves colour tags and timestamp intervals, including VFR gaps, while rebasing
+PTS to zero. Explicit audio drop, exclusive destination creation, flush/drain and
+resource cleanup are checked. Existing format and encoder size limits remain.
+173 GPU0 cases, 172 GPU1 cases and 10 selected CPU cases pass, with one unsupported
+AV1 skip. Exact results, whole-pipeline benchmarks and tested wheel: res_4.
+All four mail patches apply together on nightly 5d9dc35; runtime uses 31c3b0b.

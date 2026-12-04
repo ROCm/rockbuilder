@@ -1,0 +1,840 @@
+From 06daa6cddf525263264f01d34509fd13045791c9 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Thu, 3 Dec 2026 18:00:00 -0800
+Subject: [PATCH] Add direct HIP-to-VAAPI video encoding
+
+- Select the direct VAAPI/HIP encoder through explicit
+  codec names such as h264_vaapi, hevc_vaapi and
+  av1_vaapi for GPU tensors. Reuse existing public
+  VideoEncoder and streaming Encoder APIs; generic
+  CPU/NVIDIA codec selection is unchanged.
+
+- Allocate linear NV12 VAAPI hardware encoder surfaces,
+  export with read/write permission and import through
+  the shared checked DMA-BUF/HIP path. Reuse physical-
+  device, modifier, plane bounds, pool lifetime and
+  cleanup validation from decoding.
+
+- Convert RGB uint8 CHW tensors to HWC on GPU, then use
+  the existing RGB-to-NV12 kernel. Relocate its forward
+  colour matrix unchanged to the portable shared source
+  instead of duplicating algorithms. Use the current
+  PyTorch stream and finish writes before VAAPI
+  submission; no host pixel staging is used.
+
+- Default encoded colour metadata and conversion to
+  BT709 limited range. Honour supported codec
+  colorspace/range options. Accept unset or nv12 pixel
+  format, positive even dimensions and matching
+  devices; reject unsupported input explicitly.
+
+- Skip flushing video encoders that have accepted no
+  frames. GDB reproduced a libavcodec VAAPI crash on
+  null-frame submission after input-device validation
+  failed; an unstarted encoder has no delayed packets
+  to flush.
+
+- Independent FFmpeg CLI reproductions show HEVC
+  160x192 decoding as 192x192 and AV1 130x130 as
+  192x144, despite smaller container dimensions and no
+  display crop. Until this stack issue is resolved,
+  require HEVC/AV1 width multiples of 64 and height
+  multiples of 16. Root cause is not assigned to the
+  kernel, Mesa or FFmpeg. H264 even non-aligned sizes
+  are validated.
+
+- Compile all six FFmpeg variants for gfx1100 and
+  gfx90a. GPU regression totals: 138 pass on W7900; 137
+  pass and one unsupported AV1 case skipped on MI210.
+  Ten selected existing CPU encoder regressions pass.
+  New tests cover roundtrips, short/long streams,
+  flush, chunking, non-default streams, noncontiguous
+  input, fractional rates, colour, invalid
+  input/devices, geometry and FD cleanup.
+
+- Record 45 encoding benchmark measurements at 720p,
+  1920x1088 and 4K with three repeats, fixed QP18 and
+  saved synthetic VP9 inputs. Upload/setup and four
+  warmup frames are excluded; timed
+  conversion/submission, flushing, mux writes and
+  synchronization are included. Cross-codec QP is not
+  equal-quality normalization; short runs are not a
+  sustained production throughput claim.
+
+- This is standalone tensor encoding. Direct decoded-
+  surface transcoding, async overlap, odd encoder
+  dimensions, P010/10-bit, HDR and display-cropping
+  workarounds remain future work. Runtime tests use
+  upstream 31c3b0b plus preceding patches and FFmpeg
+  6.1.1. Newer-nightly application is checked
+  separately; NVIDIA builds were not available for
+  validation.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+
+---
+
+diff --git a/src/torchcodec/_core/ColorConversionMatrix.cpp b/src/torchcodec/_core/ColorConversionMatrix.cpp
+index 6206451..2e25587 100644
+--- a/src/torchcodec/_core/ColorConversionMatrix.cpp
++++ b/src/torchcodec/_core/ColorConversionMatrix.cpp
+@@ -138,4 +138,47 @@ void maybe_update_color_matrix(
+ }
+ 
+ 
++void compute_rgb_to_yuv_matrix(
++    AVColorSpace colorspace,
++    AVColorRange color_range,
++    float out_matrix[3][4]) {
++  auto [kr, kg, kb] = get_luma_coefficients(colorspace);
++
++  float u_scale = 2.0f * (1.0f - kb);
++  float v_scale = 2.0f * (1.0f - kr);
++
++  // Full-range RGB [0,255] -> YUV forward matrix
++  // Y = kr*R + kg*G + kb*B
++  // U = (-kr*R - kg*G + (1-kb)*B) / uScale
++  // V = ((1-kr)*R - kg*G - kb*B) / vScale
++  float y_row[3] = {kr, kg, kb};
++  float u_row[3] = {-kr / u_scale, -kg / u_scale, (1.0f - kb) / u_scale};
++  float v_row[3] = {(1.0f - kr) / v_scale, -kg / v_scale, -kb / v_scale};
++
++  bool is_full_range = (color_range == AVCOL_RANGE_JPEG);
++
++  if (is_full_range) {
++    for (int i = 0; i < 3; i++) {
++      out_matrix[0][i] = y_row[i];
++      out_matrix[1][i] = u_row[i];
++      out_matrix[2][i] = v_row[i];
++    }
++    out_matrix[0][3] = 0.0f;
++    out_matrix[1][3] = 128.0f;
++    out_matrix[2][3] = 128.0f;
++  } else {
++    // Limited range: Y scaled to [16, 235], UV scaled to [16, 240]
++    float y_scale = 219.0f / 255.0f;
++    float uv_limited_scale = 224.0f / 255.0f;
++    for (int i = 0; i < 3; i++) {
++      out_matrix[0][i] = y_row[i] * y_scale;
++      out_matrix[1][i] = u_row[i] * uv_limited_scale;
++      out_matrix[2][i] = v_row[i] * uv_limited_scale;
++    }
++    out_matrix[0][3] = 16.0f;
++    out_matrix[1][3] = 128.0f;
++    out_matrix[2][3] = 128.0f;
++  }
++}
++
+ } // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/Encoder.cpp b/src/torchcodec/_core/Encoder.cpp
+index d90c836..9c02f7f 100644
+--- a/src/torchcodec/_core/Encoder.cpp
++++ b/src/torchcodec/_core/Encoder.cpp
+@@ -350,9 +350,10 @@ int MultiStreamEncoder::add_video_stream(
+   STD_TORCH_CHECK(frame_rate > 0, "frame_rate must be > 0, got ", frame_rate);
+   VideoStream video_stream;
+   StableDevice stable_device(std::move(device));
+-  video_stream.device_interface = create_device_interface(
+-      stable_device,
+-      stable_device.type() == kStableCUDA ? "ffmpeg" : "default");
++  bool vaapi_encoder = codec && codec->size() >= 6 &&
++      codec->compare(codec->size() - 6, 6, "_vaapi") == 0;
++  video_stream.device_interface = create_device_interface(stable_device,
++      stable_device.type() == kStableCUDA ? (vaapi_encoder ? "vaapi_hip" : "ffmpeg") : "default");
+   video_stream.in_height = height;
+   video_stream.in_width = width;
+   video_stream.in_frame_rate = frame_rate;
+@@ -988,7 +989,9 @@ void MultiStreamEncoder::flush_buffers() {
+     }
+   }
+   for (auto& video_stream : video_streams_) {
+-    if (video_stream.av_stream != nullptr) {
++    // No frames means no delayed packets. Some VAAPI encoders crash when
++    // flushed before the first submission, including after input validation errors.
++    if (video_stream.av_stream != nullptr && video_stream.num_encoded_frames > 0) {
+       AutoAVPacket video_av_packet;
+       encode_video_frame(video_av_packet, UniqueAVFrame(nullptr), video_stream);
+     }
+diff --git a/src/torchcodec/_core/VaapiDeviceInterface.h b/src/torchcodec/_core/VaapiDeviceInterface.h
+index 7b49623..14b9be0 100644
+--- a/src/torchcodec/_core/VaapiDeviceInterface.h
++++ b/src/torchcodec/_core/VaapiDeviceInterface.h
+@@ -26,6 +26,9 @@ class VaapiDeviceInterface : public DeviceInterface {
+       std::optional<torch::stable::Tensor> pre_allocated_output_tensor) override;
+   std::string get_details() override;
+ 
++ protected:
++  AVBufferRef* hardware_device_context() const { return hardware_device_context_.get(); }
++
+  private:
+   UniqueAVBufferRef hardware_device_context_;
+   UniqueSwsContext planar_conversion_context_;
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+index 33064b5..ae68bdd 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+@@ -191,6 +191,73 @@ struct Surface {
+   }
+ };
+ 
++using SurfaceCache = std::map<std::pair<const void*, VASurfaceID>, std::unique_ptr<Surface>>;
++struct MappedPlanes {
++  std::array<uint8_t*, 2> data;
++  std::array<int, 2> pitches;
++};
++
++MappedPlanes map_nv12_surface(const AVFrame& frame, SurfaceCache& surfaces, bool writable) {
++  auto* pool = reinterpret_cast<AVHWFramesContext*>(frame.hw_frames_ctx->data);
++  auto* vaapi = static_cast<AVVAAPIDeviceContext*>(pool->device_ctx->hwctx);
++  VASurfaceID id = static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(frame.data[3]));
++  VAStatus status = vaSyncSurface(vaapi->display, id);
++  STD_TORCH_CHECK(status == VA_STATUS_SUCCESS, "VAAPI sync failed: ", vaErrorStr(status));
++  auto key = std::make_pair(static_cast<const void*>(pool), id);
++  auto entry = surfaces.find(key);
++  if (entry == surfaces.end()) {
++    // Resolution changes can create new pools. Keep the import cache bounded.
++    if (surfaces.size() >= 128) {
++      surfaces.clear();
++    }
++    auto surface = std::make_unique<Surface>();
++    surface->pool.reset(av_buffer_ref(frame.hw_frames_ctx));
++    STD_TORCH_CHECK(surface->pool, "Cannot retain VAAPI frame pool");
++    status = vaExportSurfaceHandle(vaapi->display, id, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
++        (writable ? VA_EXPORT_SURFACE_READ_WRITE : VA_EXPORT_SURFACE_READ_ONLY) |
++            VA_EXPORT_SURFACE_SEPARATE_LAYERS, &surface->descriptor);
++    STD_TORCH_CHECK(status == VA_STATUS_SUCCESS, "VAAPI export failed: ", vaErrorStr(status));
++    surface->exported = true;
++    const auto& desc = surface->descriptor;
++    STD_TORCH_CHECK(desc.num_objects > 0 && desc.num_objects <= 4 && desc.num_layers == 2 &&
++                    desc.fourcc == VA_FOURCC_NV12 && desc.width >= unsigned(frame.width) &&
++                    desc.height >= unsigned(frame.height), "Unsupported VAAPI NV12 export descriptor");
++    for (unsigned i = 0; i < desc.num_objects; ++i) {
++      STD_TORCH_CHECK(desc.objects[i].drm_format_modifier == 0, "vaapi_hip requires linear surfaces");
++      hipExternalMemoryHandleDesc handle{};
++      handle.type = hipExternalMemoryHandleTypeOpaqueFd;
++      handle.handle.fd = desc.objects[i].fd;
++      handle.size = desc.objects[i].size;
++      check_hip(hipImportExternalMemory(&surface->objects[i].memory, &handle));
++      hipExternalMemoryBufferDesc buffer{};
++      buffer.size = handle.size;
++      check_hip(hipExternalMemoryGetMappedBuffer(&surface->objects[i].pointer, surface->objects[i].memory, &buffer));
++    }
++    entry = surfaces.emplace(key, std::move(surface)).first;
++  }
++  Surface& surface = *entry->second;
++  std::array<uint8_t*, 2> planes{};
++  std::array<int, 2> pitches{};
++  for (unsigned plane = 0; plane < 2; ++plane) {
++    const auto& layer = surface.descriptor.layers[plane];
++    STD_TORCH_CHECK(layer.num_planes == 1 && layer.object_index[0] < surface.descriptor.num_objects,
++                    "Unsupported VAAPI plane layout");
++    STD_TORCH_CHECK(layer.drm_format == (plane == 0 ? DRM_FORMAT_R8 : DRM_FORMAT_GR88),
++                    "Unexpected VAAPI plane format");
++    unsigned index = layer.object_index[0];
++    uint64_t width = plane == 0 ? frame.width : ((uint64_t(frame.width) + 1) / 2) * 2;
++    uint64_t height = plane == 0 ? frame.height : (uint64_t(frame.height) + 1) / 2;
++    uint64_t end = uint64_t(layer.offset[0]) + (height - 1) * layer.pitch[0] + width;
++    STD_TORCH_CHECK(width <= layer.pitch[0] && layer.pitch[0] <= INT_MAX &&
++                    end <= surface.descriptor.objects[index].size,
++                    "VAAPI plane exceeds imported allocation");
++    planes[plane] = static_cast<uint8_t*>(surface.objects[index].pointer) + layer.offset[0];
++    pitches[plane] = layer.pitch[0];
++  }
++  MappedPlanes ret{planes, pitches};
++  return ret;
++}
++
+ static bool g_vaapi_hip = register_device_interface(
+     DeviceInterfaceKey(kStableCUDA, "vaapi_hip"),
+     [](const StableDevice& device) { return new VaapiHipDeviceInterface(device); });
+@@ -199,7 +266,7 @@ static bool g_vaapi_hip = register_device_interface(
+ 
+ struct VaapiHipDeviceInterface::Impl {
+   int device_index = 0;
+-  std::map<std::pair<const void*, VASurfaceID>, std::unique_ptr<Surface>> surfaces;
++  SurfaceCache surfaces;
+   CachedColorMatrix matrix;
+   ChromaFilters chroma;
+   std::vector<FrameDims> resize_dims;
+@@ -232,8 +299,17 @@ VaapiHipDeviceInterface::~VaapiHipDeviceInterface() {
+ }
+ 
+ void VaapiHipDeviceInterface::register_hardware_device_with_codec(AVCodecContext* context) {
+-  VaapiDeviceInterface::register_hardware_device_with_codec(context);
+-  context->get_format = select_linear_format;
++  STD_TORCH_CHECK(context && context->codec, "Missing VAAPI codec context");
++  if (av_codec_is_encoder(context->codec)) {
++    STD_TORCH_CHECK(context->pix_fmt == AV_PIX_FMT_VAAPI, "VAAPI encoding requires a hardware pixel format");
++    AVBufferRef* reference = av_buffer_ref(hardware_device_context());
++    STD_TORCH_CHECK(reference, "Cannot reference VAAPI encoder device");
++    av_buffer_unref(&context->hw_device_ctx);
++    context->hw_device_ctx = reference;
++  } else {
++    VaapiDeviceInterface::register_hardware_device_with_codec(context);
++    context->get_format = select_linear_format;
++  }
+ }
+ 
+ void VaapiHipDeviceInterface::initialize_color_conversion(
+@@ -267,60 +343,9 @@ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+   STD_TORCH_CHECK(frame.crop_left == 0 && frame.crop_top == 0,
+                   "vaapi_hip does not yet support left/top decoder cropping");
+   StableDeviceGuard guard(impl_->device_index);
+-  auto* vaapi = static_cast<AVVAAPIDeviceContext*>(pool->device_ctx->hwctx);
+-  VASurfaceID id = static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(frame.data[3]));
+-  VAStatus status = vaSyncSurface(vaapi->display, id);
+-  STD_TORCH_CHECK(status == VA_STATUS_SUCCESS, "VAAPI sync failed: ", vaErrorStr(status));
+-  auto key = std::make_pair(static_cast<const void*>(pool), id);
+-  auto entry = impl_->surfaces.find(key);
+-  if (entry == impl_->surfaces.end()) {
+-    // Resolution changes can create new pools. Keep the import cache bounded.
+-    if (impl_->surfaces.size() >= 128) {
+-      impl_->surfaces.clear();
+-    }
+-    auto surface = std::make_unique<Surface>();
+-    surface->pool.reset(av_buffer_ref(frame.hw_frames_ctx));
+-    STD_TORCH_CHECK(surface->pool, "Cannot retain VAAPI frame pool");
+-    status = vaExportSurfaceHandle(vaapi->display, id, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+-        VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &surface->descriptor);
+-    STD_TORCH_CHECK(status == VA_STATUS_SUCCESS, "VAAPI export failed: ", vaErrorStr(status));
+-    surface->exported = true;
+-    const auto& desc = surface->descriptor;
+-    STD_TORCH_CHECK(desc.num_objects > 0 && desc.num_objects <= 4 && desc.num_layers == 2 &&
+-                    desc.fourcc == VA_FOURCC_NV12 && desc.width >= unsigned(frame.width) &&
+-                    desc.height >= unsigned(frame.height), "Unsupported VAAPI NV12 export descriptor");
+-    for (unsigned i = 0; i < desc.num_objects; ++i) {
+-      STD_TORCH_CHECK(desc.objects[i].drm_format_modifier == 0, "vaapi_hip requires linear surfaces");
+-      hipExternalMemoryHandleDesc handle{};
+-      handle.type = hipExternalMemoryHandleTypeOpaqueFd;
+-      handle.handle.fd = desc.objects[i].fd;
+-      handle.size = desc.objects[i].size;
+-      check_hip(hipImportExternalMemory(&surface->objects[i].memory, &handle));
+-      hipExternalMemoryBufferDesc buffer{};
+-      buffer.size = handle.size;
+-      check_hip(hipExternalMemoryGetMappedBuffer(&surface->objects[i].pointer, surface->objects[i].memory, &buffer));
+-    }
+-    entry = impl_->surfaces.emplace(key, std::move(surface)).first;
+-  }
+-  Surface& surface = *entry->second;
+-  std::array<const uint8_t*, 2> planes{};
+-  std::array<int, 2> pitches{};
+-  for (unsigned plane = 0; plane < 2; ++plane) {
+-    const auto& layer = surface.descriptor.layers[plane];
+-    STD_TORCH_CHECK(layer.num_planes == 1 && layer.object_index[0] < surface.descriptor.num_objects,
+-                    "Unsupported VAAPI plane layout");
+-    STD_TORCH_CHECK(layer.drm_format == (plane == 0 ? DRM_FORMAT_R8 : DRM_FORMAT_GR88),
+-                    "Unexpected VAAPI plane format");
+-    unsigned index = layer.object_index[0];
+-    uint64_t width = plane == 0 ? frame.width : ((uint64_t(frame.width) + 1) / 2) * 2;
+-    uint64_t height = plane == 0 ? frame.height : (uint64_t(frame.height) + 1) / 2;
+-    uint64_t end = uint64_t(layer.offset[0]) + (height - 1) * layer.pitch[0] + width;
+-    STD_TORCH_CHECK(width <= layer.pitch[0] && layer.pitch[0] <= INT_MAX &&
+-                    end <= surface.descriptor.objects[index].size,
+-                    "VAAPI plane exceeds imported allocation");
+-    planes[plane] = static_cast<const uint8_t*>(surface.objects[index].pointer) + layer.offset[0];
+-    pitches[plane] = layer.pitch[0];
+-  }
++  auto mapped = map_nv12_surface(frame, impl_->surfaces, false);
++  auto& planes = mapped.data;
++  auto& pitches = mapped.pitches;
+   FrameDims final_dims = impl_->resize_dims.empty() ?
+       FrameDims(frame.height, frame.width) : impl_->resize_dims.back();
+   output.data = pre_allocated_output_tensor.has_value() ? pre_allocated_output_tensor.value() :
+@@ -386,6 +411,103 @@ void VaapiHipDeviceInterface::convert_av_frame_to_frame_output(
+   check_hip(hipStreamSynchronize(stream));
+ }
+ 
++AVPixelFormat VaapiHipDeviceInterface::get_encoding_pixel_format(
++    const AVCodec& codec, const std::optional<std::string>& user_pixel_format) const {
++  std::string name = codec.name;
++  STD_TORCH_CHECK(name.size() >= 6 && name.compare(name.size() - 6, 6, "_vaapi") == 0,
++                  "vaapi_hip encoding requires an explicit VAAPI codec such as h264_vaapi");
++  STD_TORCH_CHECK(!user_pixel_format || *user_pixel_format == "nv12",
++                  "vaapi_hip encoding currently supports NV12 only; leave pixel_format unset or use nv12");
++  return AV_PIX_FMT_VAAPI;
++}
++
++void VaapiHipDeviceInterface::setup_hardware_frame_context_for_encoding(AVCodecContext* context) {
++  STD_TORCH_CHECK(context && context->hw_device_ctx, "Missing VAAPI encoder device context");
++  STD_TORCH_CHECK(context->width > 0 && context->width <= INT_MAX / 3 && context->height > 0 &&
++                  context->width % 2 == 0 && context->height % 2 == 0,
++                  "vaapi_hip NV12 encoding requires positive even width and height");
++  // The tested Mesa/FFmpeg HEVC and AV1 paths expose rounded pool dimensions
++  // as decoded dimensions without the needed display crop. Reject partial
++  // surface blocks instead of silently returning a differently-sized video.
++  bool aligned_codec = context->codec_id == AV_CODEC_ID_HEVC || context->codec_id == AV_CODEC_ID_AV1;
++  STD_TORCH_CHECK(!aligned_codec || (context->width % 64 == 0 && context->height % 16 == 0),
++                  "vaapi_hip HEVC/AV1 encoding currently requires width multiples of 64 and height multiples of 16; "
++                  "the tested VAAPI stack otherwise emits incorrect decoded dimensions");
++  StableDeviceGuard guard(impl_->device_index);
++  UniqueAVBufferRef frames(av_hwframe_ctx_alloc(context->hw_device_ctx));
++  STD_TORCH_CHECK(frames, "Cannot allocate VAAPI encoder frame context");
++  auto* pool = reinterpret_cast<AVHWFramesContext*>(frames->data);
++  pool->format = AV_PIX_FMT_VAAPI;
++  pool->sw_format = AV_PIX_FMT_NV12;
++  pool->width = context->width;
++  pool->height = context->height;
++  auto* attributes = new (std::nothrow) LinearAttributes;
++  STD_TORCH_CHECK(attributes, "Cannot allocate VAAPI encoder linear attributes");
++  pool->user_opaque = attributes;
++  pool->free = [](AVHWFramesContext* p) { delete static_cast<LinearAttributes*>(p->user_opaque); };
++  auto* vaapi = static_cast<AVVAAPIFramesContext*>(pool->hwctx);
++  vaapi->attributes = &attributes->attribute;
++  vaapi->nb_attributes = 1;
++  int error = av_hwframe_ctx_init(frames.get());
++  STD_TORCH_CHECK(error >= 0, "Cannot initialize linear VAAPI encoder pool: ",
++                  get_ffmpeg_error_string_from_error_code(error));
++  av_buffer_unref(&context->hw_frames_ctx);
++  context->hw_frames_ctx = frames.release();
++  context->sw_pix_fmt = AV_PIX_FMT_NV12;
++  // Make the RGB->YUV matrix and encoded metadata agree. User codec options
++  // supplied to avcodec_open2 can override these defaults before frames arrive.
++  if (context->colorspace == AVCOL_SPC_UNSPECIFIED) {
++    context->colorspace = AVCOL_SPC_BT709;
++  }
++  if (context->color_range == AVCOL_RANGE_UNSPECIFIED) {
++    context->color_range = AVCOL_RANGE_MPEG;
++  }
++  if (context->color_primaries == AVCOL_PRI_UNSPECIFIED) {
++    context->color_primaries = AVCOL_PRI_BT709;
++  }
++  if (context->color_trc == AVCOL_TRC_UNSPECIFIED) {
++    context->color_trc = AVCOL_TRC_BT709;
++  }
++}
++
++UniqueAVFrame VaapiHipDeviceInterface::convert_tensor_to_av_frame_for_encoding(
++    const torch::stable::Tensor& tensor, int frame_index, AVCodecContext* context) {
++  STD_TORCH_CHECK(context && context->hw_frames_ctx && tensor.dim() == 3 && tensor.sizes()[0] == 3 &&
++                  tensor.sizes()[1] == context->height && tensor.sizes()[2] == context->width &&
++                  tensor.scalar_type() == kStableUInt8 && tensor.device().type() == kStableCUDA &&
++                  tensor.device().index() == impl_->device_index,
++                  "vaapi_hip encoding requires a matching-device CHW uint8 RGB tensor with the configured dimensions");
++  StableDeviceGuard guard(impl_->device_index);
++  UniqueAVFrame frame(av_frame_alloc());
++  STD_TORCH_CHECK(frame, "Cannot allocate VAAPI encoder frame");
++  int error = av_hwframe_get_buffer(context->hw_frames_ctx, frame.get(), 0);
++  STD_TORCH_CHECK(error >= 0, "Cannot allocate VAAPI encoder surface: ",
++                  get_ffmpeg_error_string_from_error_code(error));
++  frame->width = context->width;
++  frame->height = context->height;
++  frame->pts = frame_index;
++  frame->colorspace = context->colorspace;
++  frame->color_range = context->color_range;
++  frame->color_primaries = context->color_primaries;
++  frame->color_trc = context->color_trc;
++  auto mapped = map_nv12_surface(*frame, impl_->surfaces, true);
++  STD_TORCH_CHECK(mapped.pitches[0] % 2 == 0 && mapped.pitches[1] % 2 == 0,
++                  "VAAPI encoder requires aligned NV12 plane pitches");
++  auto hwc = torch::stable::contiguous(stable_permute(tensor, {1, 2, 0}));
++  float matrix[3][4];
++  compute_rgb_to_yuv_matrix(context->colorspace, context->color_range, matrix);
++  void* native_stream = nullptr;
++  TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
++  auto stream = static_cast<hipStream_t>(native_stream);
++  launch_rgb_to_nv12_kernel(static_cast<const uint8_t*>(hwc.const_data_ptr()), mapped.data[0], mapped.data[1],
++      frame->width, frame->height, frame->width * 3, mapped.pitches[0], mapped.pitches[1], matrix, stream);
++  check_hip(hipGetLastError());
++  // FFmpeg/VAAPI cannot observe PyTorch stream events. Complete writes before
++  // submitting the surface, retaining HWC input and the pool throughout.
++  check_hip(hipStreamSynchronize(stream));
++  return frame;
++}
++
+ std::string VaapiHipDeviceInterface::get_details() {
+   std::string ret = "VAAPI linear surfaces -> HIP RGB uint8 + antialiased bilinear resize; no host pixel staging";
+   return ret;
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.h b/src/torchcodec/_core/VaapiHipDeviceInterface.h
+index 4f52425..85d85cb 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.h
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.h
+@@ -19,6 +19,11 @@ class VaapiHipDeviceInterface final : public VaapiDeviceInterface {
+   void convert_av_frame_to_frame_output(
+       const AVFrame& frame, FrameOutput& output,
+       std::optional<torch::stable::Tensor> pre_allocated_output_tensor) override;
++  AVPixelFormat get_encoding_pixel_format(
++      const AVCodec& codec, const std::optional<std::string>& user_pixel_format) const override;
++  void setup_hardware_frame_context_for_encoding(AVCodecContext* context) override;
++  UniqueAVFrame convert_tensor_to_av_frame_for_encoding(
++      const torch::stable::Tensor& tensor, int frame_index, AVCodecContext* context) override;
+   std::string get_details() override;
+ 
+  private:
+diff --git a/src/torchcodec/_core/color_conversion.cpp b/src/torchcodec/_core/color_conversion.cpp
+index df21ce0..b6d951a 100644
+--- a/src/torchcodec/_core/color_conversion.cpp
++++ b/src/torchcodec/_core/color_conversion.cpp
+@@ -11,49 +11,6 @@
+ 
+ namespace facebook::torchcodec {
+ 
+-void compute_rgb_to_yuv_matrix(
+-    AVColorSpace colorspace,
+-    AVColorRange color_range,
+-    float out_matrix[3][4]) {
+-  auto [kr, kg, kb] = get_luma_coefficients(colorspace);
+-
+-  float u_scale = 2.0f * (1.0f - kb);
+-  float v_scale = 2.0f * (1.0f - kr);
+-
+-  // Full-range RGB [0,255] -> YUV forward matrix
+-  // Y = kr*R + kg*G + kb*B
+-  // U = (-kr*R - kg*G + (1-kb)*B) / uScale
+-  // V = ((1-kr)*R - kg*G - kb*B) / vScale
+-  float y_row[3] = {kr, kg, kb};
+-  float u_row[3] = {-kr / u_scale, -kg / u_scale, (1.0f - kb) / u_scale};
+-  float v_row[3] = {(1.0f - kr) / v_scale, -kg / v_scale, -kb / v_scale};
+-
+-  bool is_full_range = (color_range == AVCOL_RANGE_JPEG);
+-
+-  if (is_full_range) {
+-    for (int i = 0; i < 3; i++) {
+-      out_matrix[0][i] = y_row[i];
+-      out_matrix[1][i] = u_row[i];
+-      out_matrix[2][i] = v_row[i];
+-    }
+-    out_matrix[0][3] = 0.0f;
+-    out_matrix[1][3] = 128.0f;
+-    out_matrix[2][3] = 128.0f;
+-  } else {
+-    // Limited range: Y scaled to [16, 235], UV scaled to [16, 240]
+-    float y_scale = 219.0f / 255.0f;
+-    float uv_limited_scale = 224.0f / 255.0f;
+-    for (int i = 0; i < 3; i++) {
+-      out_matrix[0][i] = y_row[i] * y_scale;
+-      out_matrix[1][i] = u_row[i] * uv_limited_scale;
+-      out_matrix[2][i] = v_row[i] * uv_limited_scale;
+-    }
+-    out_matrix[0][3] = 16.0f;
+-    out_matrix[1][3] = 128.0f;
+-    out_matrix[2][3] = 128.0f;
+-  }
+-}
+-
+ torch::stable::Tensor convert_yuv_frame_to_rgb(
+     const AVFrame& av_frame,
+     const StableDevice& device,
+diff --git a/src/torchcodec/encoders/_video_encoder.py b/src/torchcodec/encoders/_video_encoder.py
+index 97ebb30..7483c71 100644
+--- a/src/torchcodec/encoders/_video_encoder.py
++++ b/src/torchcodec/encoders/_video_encoder.py
+@@ -26,7 +26,9 @@ class VideoEncoder:
+             C is 3 channels (RGB), H is height, and W is width.
+             Values must be uint8 in the range ``[0, 255]``.
+             The tensor can be on CPU or CUDA. The device of the tensor
+-            determines which encoder is used (CPU or GPU).
++            determines which encoder is used (CPU or GPU). For AMD VAAPI/HIP
++            encoding, choose an explicit codec such as ``h264_vaapi`` and set
++            ``TORCHCODEC_VAAPI_DEVICE`` to the matching DRM render node.
+         frame_rate (float): The frame rate of the **input** ``frames``. Also defines the encoded **output** frame rate.
+     """
+ 
+@@ -89,7 +91,8 @@ class VideoEncoder:
+                 See :ref:`codec_selection` for details.
+             pixel_format (str, optional): The pixel format for encoding (e.g.,
+                 "yuv420p", "yuv444p"). If not specified, uses codec's default format.
+-                Must be left as ``None`` when encoding CUDA tensors.
++                For VAAPI/HIP, use ``None`` or ``"nv12"``. For NVIDIA CUDA,
++                leave this as ``None``.
+                 See :ref:`pixel_format` for details.
+             crf (int or float, optional): Constant Rate Factor for encoding quality. Lower values
+                 mean better quality. Valid range depends on the encoder (e.g.  0-51 for libx264).
+@@ -138,7 +141,8 @@ class VideoEncoder:
+                 See :ref:`codec_selection` for details.
+             pixel_format (str, optional): The pixel format to encode frames into (e.g.,
+                 "yuv420p", "yuv444p"). If not specified, uses codec's default format.
+-                Must be left as ``None`` when encoding CUDA tensors.
++                For VAAPI/HIP, use ``None`` or ``"nv12"``. For NVIDIA CUDA,
++                leave this as ``None``.
+                 See :ref:`pixel_format` for details.
+             crf (int or float, optional): Constant Rate Factor for encoding quality. Lower values
+                 mean better quality. Valid range depends on the encoder (e.g.  0-51 for libx264).
+@@ -198,7 +202,8 @@ class VideoEncoder:
+                 See :ref:`codec_selection` for details.
+             pixel_format (str, optional): The pixel format for encoding (e.g.,
+                 "yuv420p", "yuv444p"). If not specified, uses codec's default format.
+-                Must be left as ``None`` when encoding CUDA tensors.
++                For VAAPI/HIP, use ``None`` or ``"nv12"``. For NVIDIA CUDA,
++                leave this as ``None``.
+                 See :ref:`pixel_format` for details.
+             crf (int or float, optional): Constant Rate Factor for encoding quality. Lower values
+                 mean better quality. Valid range depends on the encoder (e.g.  0-51 for libx264).
+diff --git a/test/test_vaapi_hip_encoding.py b/test/test_vaapi_hip_encoding.py
+new file mode 100644
+index 0000000..3d89d74
+--- /dev/null
++++ b/test/test_vaapi_hip_encoding.py
+@@ -0,0 +1,179 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""Opt-in direct HIP RGB -> VAAPI encoding tests."""
++import gc
++import io
++import os
++from pathlib import Path
++
++import pytest
++import torch
++from torchcodec.decoders import VideoDecoder
++from torchcodec.encoders import Encoder, VideoEncoder
++
++pytestmark = pytest.mark.skipif(
++    not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test"
++)
++DEVICE = os.environ.get("TORCHCODEC_HIP_TEST_DEVICE", "cuda:0")
++CODECS = ["h264_vaapi", "hevc_vaapi"]
++
++
++def frames(count=12, height=192, width=320):
++    x = torch.linspace(20, 220, width)[None, :].expand(height, width)
++    y = torch.linspace(20, 220, height)[:, None].expand(height, width)
++    image = torch.stack([x, y, (x + y) / 2]).round().to(torch.uint8)
++    ret = torch.stack([image + index % 8 for index in range(count)]).to(DEVICE)
++    return ret
++
++
++def assert_roundtrip(encoded, source, rate=24.):
++    decoder = VideoDecoder(encoded, num_ffmpeg_threads=1)
++    assert len(decoder) == len(source)
++    result = decoder.get_frames_at(list(range(len(source))))
++    expected = source.cpu().float()
++    difference = result.data.float() - expected
++    mse = difference.square().mean().item()
++    psnr = float("inf") if mse == 0 else 10 * __import__("math").log10(255**2 / mse)
++    assert psnr > 32, f"RGB roundtrip PSNR {psnr} dB"
++    assert difference.abs().mean() < 4
++    assert result.data.shape == source.shape
++    times = torch.arange(len(source), dtype=torch.float64) / rate
++    torch.testing.assert_close(result.pts_seconds, times, atol=0.0011, rtol=0)
++
++
++@pytest.mark.parametrize("codec", CODECS)
++@pytest.mark.parametrize("count", [1, 5, 48])
++def test_memory_roundtrip_and_flush(codec, count):
++    source = frames(count)
++    encoded = VideoEncoder(source, frame_rate=24).to_tensor(
++        "matroska", codec=codec, extra_options={"qp": "18"})
++    assert encoded.device.type == "cpu" and encoded.dtype == torch.uint8
++    assert_roundtrip(encoded, source)
++
++
++@pytest.mark.parametrize("codec", CODECS)
++def test_file_fractional_rate_and_noncontiguous(tmp_path, codec):
++    source = frames(12, width=384)[:, :, :, ::2]
++    assert not source.is_contiguous()
++    dest = tmp_path / "encoded.mp4"
++    VideoEncoder(source, frame_rate=30000/1001).to_file(dest, codec=codec, extra_options={"qp": "18"})
++    assert_roundtrip(dest, source, 30000/1001)
++
++
++@pytest.mark.parametrize("codec", CODECS)
++def test_streaming_batches_on_current_stream(codec):
++    current = torch.cuda.current_device()
++    stream = torch.cuda.Stream(device=DEVICE)
++    with torch.cuda.stream(stream):
++        source = frames(64)
++        output = io.BytesIO()
++        encoder = Encoder()
++        video = encoder.add_video(height=192, width=320, frame_rate=24, device=DEVICE,
++                                  codec=codec, extra_options={"qp": "18"})
++        with encoder.open_file_like(output, format="matroska"):
++            video.add_frames(source[:1])
++            video.add_frames(source[1:17])
++            video.add_frames(source[17:])
++        torch.cuda.synchronize(DEVICE)
++        assert_roundtrip(output.getvalue(), source)
++    assert torch.cuda.current_device() == current
++
++
++@pytest.mark.parametrize("width,height", [(321, 192), (320, 193), (321, 193)])
++def test_odd_encoder_dimensions_rejected(width, height):
++    with pytest.raises(RuntimeError, match="positive even width and height"):
++        VideoEncoder(frames(1, height, width), frame_rate=24).to_tensor("matroska", codec="h264_vaapi")
++
++
++def test_invalid_pixel_format():
++    with pytest.raises(RuntimeError, match="NV12 only"):
++        VideoEncoder(frames(1), frame_rate=24).to_tensor(
++            "matroska", codec="h264_vaapi", pixel_format="yuv444p")
++
++
++def test_device_mismatch():
++    if torch.cuda.device_count() < 2:
++        pytest.skip("Requires two GPUs")
++    other = "cuda:1" if DEVICE == "cuda:0" else "cuda:0"
++    encoder = Encoder()
++    video = encoder.add_video(height=192, width=320, frame_rate=24, device=DEVICE, codec="h264_vaapi")
++    with encoder.open_file_like(io.BytesIO(), format="matroska"):
++        with pytest.raises(RuntimeError, match="same device"):
++            video.add_frames(frames(1).to(other))
++
++
++def test_drm_device_mismatch(monkeypatch):
++    other = "/dev/dri/renderD129" if DEVICE == "cuda:0" else "/dev/dri/renderD128"
++    monkeypatch.setenv("TORCHCODEC_VAAPI_DEVICE", other)
++    with pytest.raises(RuntimeError, match="same physical GPU"):
++        VideoEncoder(frames(1), frame_rate=24).to_tensor("matroska", codec="h264_vaapi")
++
++
++def test_encoder_fd_cleanup():
++    source = frames(2)
++    gc.collect()
++    before = len(list(Path("/proc/self/fd").iterdir()))
++    for _ in range(12):
++        VideoEncoder(source, frame_rate=24).to_tensor("matroska", codec="h264_vaapi")
++    gc.collect()
++    assert len(list(Path("/proc/self/fd").iterdir())) <= before + 2
++
++
++def test_av1_capability():
++    source = frames(8)
++    if torch.cuda.get_device_properties(DEVICE).gcnArchName.startswith("gfx1100"):
++        encoded = VideoEncoder(source, frame_rate=24).to_tensor(
++            "matroska", codec="av1_vaapi", extra_options={"qp": "18"})
++        assert_roundtrip(encoded, source)
++    else:
++        with pytest.raises(RuntimeError):
++            VideoEncoder(source, frame_rate=24).to_tensor("matroska", codec="av1_vaapi")
++
++
++@pytest.mark.parametrize("width,height", [(160, 192), (192, 162), (194, 194)])
++def test_hevc_partial_coding_units_rejected(width, height):
++    with pytest.raises(RuntimeError, match="width multiples of 64"):
++        VideoEncoder(frames(1, height, width), frame_rate=24).to_tensor("matroska", codec="hevc_vaapi")
++
++
++@pytest.mark.parametrize("width,height", [(130, 130), (162, 194)])
++def test_h264_partial_coding_units_roundtrip(width, height):
++    source = frames(4, height, width)
++    encoded = VideoEncoder(source, frame_rate=24).to_tensor(
++        "matroska", codec="h264_vaapi", extra_options={"qp": "18"})
++    assert_roundtrip(encoded, source)
++
++
++@pytest.mark.parametrize("codec", ["hevc_vaapi", "av1_vaapi"])
++def test_aligned_non_square_roundtrip(codec):
++    if codec == "av1_vaapi" and DEVICE == "cuda:1":
++        pytest.skip("MI210 VAAPI driver does not expose AV1 encoding")
++    source = frames(4, 160, 192)
++    encoded = VideoEncoder(source, frame_rate=24).to_tensor(
++        "matroska", codec=codec, extra_options={"qp": "18"})
++    assert_roundtrip(encoded, source)
++
++
++@pytest.mark.parametrize("width,height", [(130, 130), (162, 194)])
++def test_av1_partial_surface_blocks_rejected(width, height):
++    with pytest.raises(RuntimeError, match="width multiples of 64"):
++        VideoEncoder(frames(1, height, width), frame_rate=24).to_tensor("matroska", codec="av1_vaapi")
++
++
++def test_empty_stream_closes_without_flushing_unstarted_encoder():
++    output = io.BytesIO()
++    encoder = Encoder()
++    encoder.add_video(height=192, width=320, frame_rate=24, device=DEVICE, codec="h264_vaapi")
++    with encoder.open_file_like(output, format="matroska"):
++        pass
++    encoder.close()  # Closing twice is also harmless.
++
++
++@pytest.mark.parametrize("colour_range", ["tv", "pc"])
++@pytest.mark.parametrize("colorspace", ["bt709", "smpte170m"])
++def test_colour_tags_and_matrix(colour_range, colorspace):
++    source = frames(8)
++    encoded = VideoEncoder(source, frame_rate=24).to_tensor("matroska", codec="h264_vaapi",
++        extra_options={"qp": "18", "color_range": colour_range, "colorspace": colorspace})
++    assert_roundtrip(encoded, source)
+diff --git a/tools/vaapi/README.md b/tools/vaapi/README.md
+index 1a796b3..ac3ca56 100644
+--- a/tools/vaapi/README.md
++++ b/tools/vaapi/README.md
+@@ -34,7 +34,7 @@ Use `device="cuda:0"` for GPU tensors. The render node and output tensor device
+ independent in this host-staged baseline: do not infer GPU ordinals from DRM node numbers.
+ The public VideoDecoder constructor is unchanged; this is an experimental core API variant.
+ Unsupported decoder configurations fail instead of silently falling back to software decode.
+-Encoding and audio are outside the backend's scope.
++Audio remains outside this backend; direct GPU video encoding is documented below.
+ 
+ ```bash
+ TORCHCODEC_TEST_VAAPI=1 TORCHCODEC_VAAPI_DEVICE=/dev/dri/renderD128 python -m pytest test/test_vaapi.py
+@@ -242,3 +242,77 @@ Validation: test/test_vaapi_hip_resize.py covers odd/even source/output sizes,
+ upscaling, downscaling, independent stretching, one-pixel output dimensions,
+ identity and chained transforms, NHWC, batches, current streams and lifetimes.
+ Hardware decode minimum dimensions still apply to inputs, not resized outputs.
++
++
++## Direct GPU encoding
++
++With ENABLE_VAAPI_HIP=ON, select an explicit FFmpeg VAAPI encoder name for a
++ROCm GPU tensor. Backend selection uses the codec name, independently of the
++selected decoding backend. Existing CPU and NVIDIA encoder selection is unchanged.
++
++```python
++import torch
++from torchcodec.encoders import VideoEncoder
++
++# RGB uint8 NCHW frames on the GPU matching TORCHCODEC_VAAPI_DEVICE.
++frames = torch.zeros((24, 3, 720, 1280), dtype=torch.uint8, device="cuda:0")
++VideoEncoder(frames, frame_rate=24).to_file(
++    "output.mp4", codec="h264_vaapi", extra_options={"qp": "18"})
++```
++
++The streaming Encoder.add_video API uses the same explicit codec selection and
++supports chunked submissions and file-like output. Compressed output bytes are
++returned on CPU; image pixels remain on GPU through RGB-to-NV12 conversion and
++hardware encoder submission. GPU tensors may be noncontiguous; normalization
++and CHW-to-HWC copies use GPU memory. The caller's current PyTorch stream is used,
++then synchronized before FFmpeg submission because VAAPI cannot wait on a HIP
++stream event directly. This first implementation does not overlap conversion
++with encoding asynchronously.
++
++Supported input is RGB uint8 with positive even width/height. Leave pixel_format
++unset, or set it to nv12. P010/10-bit and HDR encoding are not implemented.
++Default conversion and encoded colour metadata use BT.709 limited range;
++FFmpeg extra_options can select colorspace and color_range. Explicit CRF/preset
++support depends on the selected hardware encoder; use its supported QP/rate
++control options rather than assuming libx264 options are portable.
++
++H.264 and HEVC are validated on gfx1100/W7900 and gfx90a/MI210. AV1 is validated
++on gfx1100; the tested gfx90a driver does not support AV1 encoding. Actual
++availability and minimum/maximum dimensions depend on the codec and VAAPI driver.
++The tested HEVC encoder requires width at least 130; 192x128 works.
++
++The installed Mesa/FFmpeg stack emits incorrect visible dimensions for HEVC/AV1
++when width is not a multiple of 64 or height is not a multiple of 16. Independent
++FFmpeg CLI reproduction confirmed the HEVC issue. Until display cropping is
++handled correctly, this backend rejects those HEVC/AV1 sizes explicitly.
++For example, 1920x1080 is supported for H.264; HEVC/AV1 require a compatible size
++such as 1920x1088. Resizing to that size changes geometry; it is not silent padding
++or an equivalent replacement for 1080-line output. Cropping metadata fixes remain
++future work. H.264 roundtrips at 130x130 and 162x194 are validated.
++
++Linear encoder surfaces are allocated from a VAAPI hardware frame pool, exported
++with read/write permission, imported through the shared checked DMA-BUF/HIP
++mapping, and filled with the existing RGB-to-NV12 kernel. Pool lifetime, modifiers,
++plane bounds, physical-device matching and resource cleanup are validated.
++Input validation errors do not flush an encoder that has received no frames;
++this prevents a reproduced FFmpeg VAAPI null-flush crash. Empty sessions produce
++no video frames and can be closed safely.
++
++Tests are in test/test_vaapi_hip_encoding.py: short/long roundtrips, flushing,
++streaming batches, current streams/devices, noncontiguous inputs, fractional rates,
++colour matrices/ranges, geometry and device errors, AV1 capability and FD cleanup.
++Lossy encoding is checked for geometry, count, timestamps and PSNR on smooth RGB
++signals, rather than exact RGB equality after chroma subsampling and compression.
++
++### Alternatives considered
++
++CPU download/conversion/upload would allow simpler encoder integration but adds
++host pixel transfers. The direct import path reuses the validated device matching
++and surface checks instead. A new public encoder backend parameter was unnecessary
++for this first implementation because explicit VAAPI codec names already identify
++the backend through the existing API. Generic codec aliases remain unchanged.
++Silently accepting affected HEVC/AV1 dimensions was rejected because the output
++bitstream can decode at a different size from the container metadata.
++
++Direct decode-to-encode surface forwarding and YUV-plane resizing belong to the
++separate transcoding stage; standalone tensor encoding does not implement them.
