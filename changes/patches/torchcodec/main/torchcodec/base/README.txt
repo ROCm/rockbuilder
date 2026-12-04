@@ -190,3 +190,25 @@ crop preserves it; resize defines square pixels. Reusable transform objects are
 not mutated. Black padding is GPU RGB, preserving uint8/high-precision staging.
 62 new decoder geometry/metadata cases per GPU configuration and 59 upstream CPU
 transform/metadata cases pass in the complete series. No implicit HDR conversion.
+
+
+Ninth patch: 0009-add-direct-yuv-transcode-geometry.patch
+
+Adds the geometry list to direct Y/UV transcoding, with no RGB roundtrip or host
+pixel staging. Handles odd intermediates and chroma phase, full/limited black,
+source pixel-shape preservation, square-pixel aspect correction and burned-in
+metadata/user rotation. Retains display-context sharing, surface forwarding,
+legacy separable resize, timestamps, colour/HDR data and safe file/FD cleanup.
+processed_frames aliases resized_frames for all processed geometry frames.
+
+Combined full and targeted validation: 472 cases pass with GPU0 selected; 468 pass
+with GPU1 selected and four unsupported AV1 skips. 59 CPU cases and 216 native
+plane/filter/storage/canary cases pass. 216 new timing records include full file
+transcode and steady decode geometry, plus the earlier 72 crop measurements.
+New general geometry is slower than preserved legacy resize; no speedup claim.
+Results, exact inputs/outputs, tested wheel, sources, commands and hashes: res_6.
+All nine patches apply on 31c3b0b and 5d9dc35 and reproduce the tested base source
+byte-for-byte. Newer nightly runtime remains untested. HEVC/AV1 alignment guards
+remain; this does not fix the installed-stack 1080p display-cropping limitation.
+This checkout's default nightly config still leaves VAAPI/HIP disabled; enable
+both backends and the matching HIP architecture flags as in the saved build script.
