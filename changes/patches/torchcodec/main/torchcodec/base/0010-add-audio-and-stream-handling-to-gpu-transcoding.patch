@@ -1,0 +1,1306 @@
+From d8d557cbd6df7decef35714f76e4350e01664459 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Fri, 4 Dec 2026 04:47:35 -0800
+Subject: [PATCH] Add audio and stream handling to GPU
+ transcoding
+
+- Add explicit audio copy/encode and subtitle copy
+  policies to direct VAAPI/HIP transcoding. Keep
+  error/drop defaults and select absolute input stream
+  indices without silently copying other videos, cover
+  art or data streams.
+- Follow audio/subtitle packets in the existing demuxer
+  without exposing subtitle packets as decoded
+  audio/video objects. Register copied codec
+  parameters, extradata, side data and stream maps
+  before writing the shared muxer header.
+- Retain descriptive stream labels and dispositions.
+  Copy global tags, video labels and chapters only on
+  request; omit stale rotation/duration/encoder
+  statistics. Copy attachments only by explicit index,
+  including codec-less text attachments validated by
+  the muxer.
+- Use one common rational origin for video, audio,
+  subtitles and chapters. Keep earlier selected starts;
+  round the origin down to the video clock and rescale
+  into actual post-header muxer time bases. Preserve
+  negative codec preroll and disable implicit muxer
+  shifts that could desynchronize chapter times.
+- Clone compressed packets with side data, preserve
+  PTS/DTS/durations, validate time bases and per-stream
+  DTS order, and let the muxer adapt supported
+  bitstreams such as AAC ADTS to MP4. Reject
+  incompatible stream/container selections and clean
+  only newly created outputs.
+- Bound leading compressed packet buffering before
+  first decoded video frame setup to64MiB by default,
+  with an explicit configurable limit. Retain
+  decoder/display/surface ownership while initializing
+  output from frame-derived video metadata.
+- Decode selected audio on CPU and reuse resampling,
+  FIFO and encoding machinery with timestamp-aware
+  initial sample positions. Keep audio off the GPU
+  while video stays in its direct YUV hardware path.
+  Support explicit codec, sample rate, channel count
+  and bitrate.
+- Preserve compatible input audio sample formats and
+  FLAC integer precision up to24bits. Require canonical
+  channel layouts, infer unspecified mono/stereo
+  conventionally, and reject ambiguous surround
+  ordering or dynamic audio format changes.
+- Validate continuous audio timestamps against
+  accumulated sample counts, allowing only input-clock
+  quantization uncertainty. Reject internal
+  gaps/overlaps and missing timestamps instead of
+  silently concatenating or filling audio. Drain
+  decoder, resampler, FIFO, codec and muxer tails; do
+  not truncate to the shorter stream.
+- Keep destruction noexcept while explicit close
+  reports errors. Set audio global-header flags when
+  required by the output container. Retain existing
+  HEVC/AV1 alignment, HDR and GPU-device guards.
+- Build all six FFmpeg variants; runtime validation
+  uses6.1.1 and matching rebuilt PyTorch in an isolated
+  environment. Run37 new stream tests per GPU on
+  gfx1100/W7900 and gfx90a/MI210, including exact
+  copied payloads, relative timestamps, VFR, nonzero
+  starts, AAC/Opus delay/discard, short tails, 16/24bit
+  FLAC, 5.1, resampling, subtitles and
+  attachment/metadata cleanup.
+- Existing regressions pass unchanged:472 GPU0,468 GPU1
+  with4 unsupported AV1 skips,59 CPU transform/metadata
+  and13 CPU audio/mux encoder tests. Preserve
+  res_1-res_6 and save reproducible new evidence in
+  res_7. Newer-nightly patch application is separate
+  from runtime validation; no standard-stack install or
+  NVIDIA claim.
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ src/torchcodec/_core/Demuxer.cpp      |  13 +
+ src/torchcodec/_core/Demuxer.h        |   3 +
+ src/torchcodec/_core/Encoder.cpp      | 235 ++++++++++++++++-
+ src/torchcodec/_core/Encoder.h        |  20 ++
+ src/torchcodec/_core/Transcode.cpp    | 156 ++++++++++-
+ src/torchcodec/_core/Transcode.h      |  11 +-
+ src/torchcodec/_core/custom_ops.cpp   |  17 +-
+ src/torchcodec/encoders/_transcode.py |  69 ++++-
+ test/test_vaapi_hip_streams.py        | 364 ++++++++++++++++++++++++++
+ tools/vaapi/README.md                 |  55 ++++
+ 10 files changed, 920 insertions(+), 23 deletions(-)
+ create mode 100644 test/test_vaapi_hip_streams.py
+
+diff --git a/src/torchcodec/_core/Demuxer.cpp b/src/torchcodec/_core/Demuxer.cpp
+index 32a10ac..b71ac48 100644
+--- a/src/torchcodec/_core/Demuxer.cpp
++++ b/src/torchcodec/_core/Demuxer.cpp
+@@ -213,6 +213,19 @@ std::pair<int, AVMediaType> Demuxer::add_stream(
+   return {index, format_context_->streams[index]->codecpar->codec_type};
+ }
+ 
++void Demuxer::add_packet_stream(int index) {
++  STD_TORCH_CHECK(!has_demuxed_ && index >= 0 && unsigned(index) < format_context_->nb_streams,
++                  "Packet streams must be selected before reading, with a valid index");
++  auto* stream = format_context_->streams[index];
++  STD_TORCH_CHECK(stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO ||
++                  stream->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE,
++                  "Only audio/subtitle packet copy is supported");
++  STD_TORCH_CHECK(std::find(active_stream_indices_.begin(), active_stream_indices_.end(), index) ==
++                  active_stream_indices_.end(), "Duplicate packet stream selection");
++  stream->discard = AVDISCARD_DEFAULT;
++  active_stream_indices_.push_back(index);
++}
++
+ torch::stable::Tensor Demuxer::get_audio_video_stream_indices() const {
+   std::vector<int> indices;
+   for (unsigned int i = 0; i < format_context_->nb_streams; ++i) {
+diff --git a/src/torchcodec/_core/Demuxer.h b/src/torchcodec/_core/Demuxer.h
+index ba2b1ce..25420be 100644
+--- a/src/torchcodec/_core/Demuxer.h
++++ b/src/torchcodec/_core/Demuxer.h
+@@ -94,6 +94,9 @@ class FORCE_PUBLIC_VISIBILITY Demuxer {
+   // it belongs to is on the packet itself, as `stream_index`.
+   UniqueAVPacket next_packet();
+ 
++  // Follow compressed audio/subtitle packets without promising frame decoding.
++  void add_packet_stream(int stream_index);
++
+   // Moves the *container*: every followed stream jumps, so every decoder fed by
+   // this demuxer must be reset. The target is resolved against `stream_index`,
+   // or against get_reference_stream() when it is left unspecified.
+diff --git a/src/torchcodec/_core/Encoder.cpp b/src/torchcodec/_core/Encoder.cpp
+index 8bc78f9..babddd1 100644
+--- a/src/torchcodec/_core/Encoder.cpp
++++ b/src/torchcodec/_core/Encoder.cpp
+@@ -1,3 +1,7 @@
++#include <algorithm>
++#include <limits>
++#include <cctype>
++#include <cstring>
+ #include <sstream>
+ 
+ #include "Encoder.h"
+@@ -273,7 +277,11 @@ void sort_codec_options(
+ } // namespace
+ 
+ MultiStreamEncoder::~MultiStreamEncoder() {
+-  close();
++  try {
++    close();
++  } catch (...) {
++    // Explicit close reports failures; destruction must remain noexcept.
++  }
+ }
+ 
+ MultiStreamEncoder::MultiStreamEncoder() {
+@@ -548,9 +556,10 @@ void MultiStreamEncoder::initialize_video_stream(VideoStream& video_stream) {
+ void MultiStreamEncoder::initialize_audio_stream(AudioStream& audio_stream) {
+   // We use the AVFormatContext's default codec for that
+   // specific format/container.
+-  const AVCodec* av_codec =
+-      avcodec_find_encoder(av_format_context_->oformat->audio_codec);
+-  STD_TORCH_CHECK(av_codec != nullptr, "Codec not found");
++  const AVCodec* av_codec = audio_stream.transcode_codec.empty() ?
++      avcodec_find_encoder(av_format_context_->oformat->audio_codec) :
++      avcodec_find_encoder_by_name(audio_stream.transcode_codec.c_str());
++  STD_TORCH_CHECK(av_codec != nullptr && av_codec->type == AVMEDIA_TYPE_AUDIO, "Audio codec not found");
+ 
+   AVCodecContext* av_codec_context = avcodec_alloc_context3(av_codec);
+   STD_TORCH_CHECK(
+@@ -589,6 +598,28 @@ void MultiStreamEncoder::initialize_audio_stream(AudioStream& audio_stream) {
+   audio_stream.av_codec_context->sample_fmt =
+       find_best_output_sample_format(*av_codec);
+ 
++  if (audio_stream.transcode_source) {
++    auto source_format = static_cast<AVSampleFormat>(audio_stream.transcode_source->codecpar->format);
++    const auto* supported = get_supported_output_sample_formats(*av_codec);
++    if (supported) {
++      for (int i = 0; supported[i] != AV_SAMPLE_FMT_NONE; ++i) {
++        if (supported[i] == source_format) {
++          audio_stream.av_codec_context->sample_fmt = source_format;
++          break;
++        }
++      }
++    }
++    if (av_codec->id == AV_CODEC_ID_FLAC) {
++      int bits = audio_stream.transcode_source->codecpar->bits_per_raw_sample;
++      STD_TORCH_CHECK(bits <= 24, "FLAC audio transcoding currently supports source precision up to 24 bits");
++      if (bits > 0) {
++        audio_stream.av_codec_context->bits_per_raw_sample = bits;
++      }
++    }
++  }
++  if (av_format_context_->oformat->flags & AVFMT_GLOBALHEADER) {
++    audio_stream.av_codec_context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
++  }
+   int status =
+       avcodec_open2(audio_stream.av_codec_context.get(), av_codec, nullptr);
+   STD_TORCH_CHECK(
+@@ -628,6 +659,137 @@ void MultiStreamEncoder::initialize_audio_stream(AudioStream& audio_stream) {
+   audio_stream.av_audio_fifo.reset(av_audio_fifo);
+ }
+ 
++namespace {
++int64_t subtract_copy_offset(int64_t value, int64_t offset) {
++  STD_TORCH_CHECK((offset <= 0 || value >= std::numeric_limits<int64_t>::min() + offset) &&
++                  (offset >= 0 || value <= std::numeric_limits<int64_t>::max() + offset),
++                  "Copied timestamp overflow");
++  return value - offset;
++}
++
++void copy_descriptive_tags(AVDictionary** output, AVDictionary* input) {
++  AVDictionaryEntry* tag = nullptr;
++  while ((tag = av_dict_get(input, "", tag, AV_DICT_IGNORE_SUFFIX))) {
++    std::string key(tag->key);
++    std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
++    if (key == "rotate" || key == "duration" || key == "encoder" || key == "bps" ||
++        key.find("number_of_") == 0 || key.find("_statistics_") != std::string::npos) {
++      continue;
++    }
++    STD_TORCH_CHECK(av_dict_set(output, tag->key, tag->value, 0) >= 0, "Cannot copy descriptive metadata");
++  }
++}
++} // namespace
++
++void MultiStreamEncoder::set_packet_copy(const AVFormatContext& source, int video_index, std::vector<int> indices,
++    bool metadata, int64_t origin, AVRational time_base) {
++  STD_TORCH_CHECK(!closed_ && !header_written_ && !copy_source_, "Packet copy must be configured before open");
++  STD_TORCH_CHECK(time_base.num > 0 && time_base.den > 0, "Invalid common timeline time base");
++  copy_source_ = &source;
++  copy_video_index_ = video_index;
++  copy_indices_ = std::move(indices);
++  copy_metadata_ = metadata;
++  copy_origin_ = origin;
++  copy_origin_time_base_ = time_base;
++}
++
++void MultiStreamEncoder::initialize_packet_copy() {
++  if (!copy_source_) {
++    return;
++  }
++  // Keep the explicit common timeline; an implicit muxer shift could move
++  // packets without moving chapter times already written in the header.
++  av_format_context_->avoid_negative_ts = 0; // Disabled, including older FFmpeg headers.
++  if (copy_metadata_) {
++    copy_descriptive_tags(&av_format_context_->metadata, copy_source_->metadata);
++    auto* video = video_streams_.at(0).av_stream;
++    auto* original = copy_source_->streams[copy_video_index_];
++    copy_descriptive_tags(&video->metadata, original->metadata);
++    video->disposition = original->disposition & ~AV_DISPOSITION_ATTACHED_PIC;
++    for (unsigned i = 0; i < copy_source_->nb_chapters; ++i) {
++      const auto* input = copy_source_->chapters[i];
++      STD_TORCH_CHECK(input->time_base.num > 0 && input->time_base.den > 0 && input->end >= input->start &&
++                      av_format_context_->nb_chapters < unsigned(INT_MAX), "Invalid chapter timing/count");
++      auto* chapter = static_cast<AVChapter*>(av_mallocz(sizeof(AVChapter)));
++      STD_TORCH_CHECK(chapter, "Cannot allocate chapter");
++      int chapter_count = av_format_context_->nb_chapters;
++      int status = av_dynarray_add_nofree(&av_format_context_->chapters, &chapter_count, chapter);
++      if (status < 0) {
++        av_free(chapter);
++        STD_TORCH_CHECK(false, "Cannot retain chapter");
++      }
++      av_format_context_->nb_chapters = chapter_count;
++      chapter->id = input->id;
++      chapter->time_base = input->time_base;
++      int64_t offset = av_rescale_q(copy_origin_, copy_origin_time_base_, input->time_base);
++      chapter->start = subtract_copy_offset(input->start, offset);
++      chapter->end = subtract_copy_offset(input->end, offset);
++      copy_descriptive_tags(&chapter->metadata, input->metadata);
++    }
++  }
++  for (auto& audio : audio_streams_) {
++    if (audio.transcode_source) {
++      copy_descriptive_tags(&audio.av_stream->metadata, audio.transcode_source->metadata);
++      audio.av_stream->disposition = audio.transcode_source->disposition;
++    }
++  }
++  for (int index : copy_indices_) {
++    const auto* input = copy_source_->streams[index];
++    int supported = avformat_query_codec(av_format_context_->oformat, input->codecpar->codec_id, FF_COMPLIANCE_NORMAL);
++    // Attachments may have codec_id NONE; the muxer validates MIME/extradata at header time.
++    STD_TORCH_CHECK(input->codecpar->codec_type == AVMEDIA_TYPE_ATTACHMENT || supported != 0,
++                    "Output container does not support copied stream ", index);
++    auto* output = avformat_new_stream(av_format_context_.get(), nullptr);
++    STD_TORCH_CHECK(output, "Cannot allocate copied output stream");
++    STD_TORCH_CHECK(avcodec_parameters_copy(output->codecpar, input->codecpar) >= 0, "Cannot copy codec parameters");
++    output->codecpar->codec_tag = 0;
++    output->time_base = input->time_base;
++    output->disposition = input->disposition;
++    copy_descriptive_tags(&output->metadata, input->metadata);
++#if !FFMPEG_HAS_CODED_SIDE_DATA
++    for (int i = 0; i < input->nb_side_data; ++i) {
++      auto& side = input->side_data[i];
++      auto* data = av_stream_new_side_data(output, side.type, side.size);
++      STD_TORCH_CHECK(data, "Cannot copy stream side data");
++      std::memcpy(data, side.data, side.size);
++    }
++#endif
++    copy_outputs_.emplace(index, output);
++  }
++}
++
++void MultiStreamEncoder::copy_packet(const AVPacket& input) {
++  STD_TORCH_CHECK(header_written_ && !closed_ && copy_source_, "Packet copy output is not open");
++  auto found = copy_outputs_.find(input.stream_index);
++  STD_TORCH_CHECK(found != copy_outputs_.end(), "Packet stream not selected for copy");
++  const auto* source = copy_source_->streams[input.stream_index];
++  STD_TORCH_CHECK(source->time_base.num > 0 && source->time_base.den > 0 && input.pts != AV_NOPTS_VALUE &&
++                  (source->codecpar->codec_type != AVMEDIA_TYPE_AUDIO || input.dts != AV_NOPTS_VALUE),
++                  "Copied packets require valid time bases and presentation/decode timestamps");
++  auto* output = found->second;
++  UniqueAVPacket packet(av_packet_clone(&input));
++  STD_TORCH_CHECK(packet, "Cannot retain compressed packet");
++  int64_t offset = av_rescale_q(copy_origin_, copy_origin_time_base_, source->time_base);
++  for (auto* timestamp : {&packet->pts, &packet->dts}) {
++    if (*timestamp != AV_NOPTS_VALUE) {
++      *timestamp = subtract_copy_offset(*timestamp, offset);
++      STD_TORCH_CHECK(*timestamp != AV_NOPTS_VALUE, "Copied timestamp collides with missing-PTS sentinel");
++    }
++  }
++  av_packet_rescale_ts(packet.get(), source->time_base, output->time_base);
++  if (packet->dts != AV_NOPTS_VALUE) {
++    auto previous = copy_last_dts_.find(input.stream_index);
++    STD_TORCH_CHECK(previous == copy_last_dts_.end() || packet->dts > previous->second ||
++                    ((av_format_context_->oformat->flags & AVFMT_TS_NONSTRICT) && packet->dts == previous->second),
++                    "Copied packet DTS is not monotonic");
++    copy_last_dts_[input.stream_index] = packet->dts;
++  }
++  packet->stream_index = output->index;
++  packet->pos = -1;
++  int status = av_interleaved_write_frame(av_format_context_.get(), packet.get());
++  STD_TORCH_CHECK(status >= 0, "Cannot mux copied packet: ", get_ffmpeg_error_string_from_error_code(status));
++}
++
+ void MultiStreamEncoder::open_streams_and_write_header() {
+   STD_TORCH_CHECK(
+       !video_streams_.empty() || !audio_streams_.empty(),
+@@ -640,6 +802,8 @@ void MultiStreamEncoder::open_streams_and_write_header() {
+     initialize_audio_stream(audio_stream);
+   }
+ 
++  initialize_packet_copy();
++
+   int status = avformat_write_header(
+       av_format_context_.get(), av_format_options_.get_address());
+   STD_TORCH_CHECK(
+@@ -786,6 +950,67 @@ void MultiStreamEncoder::encode_video_frame(
+   }
+ }
+ 
++void MultiStreamEncoder::set_transcode_audio(int index, const AVStream& source, const std::string& codec) {
++  STD_TORCH_CHECK(!header_written_ && !closed_ && index >= 0 && size_t(index) < audio_streams_.size(),
++                  "Configure audio transcoding before opening");
++  STD_TORCH_CHECK(source.time_base.num > 0 && source.time_base.den > 0, "Invalid audio time base");
++  auto& stream = audio_streams_[index];
++  stream.transcode_source = &source;
++  stream.transcode_codec = codec;
++}
++
++void MultiStreamEncoder::add_audio_frame(const AVFrame& frame, int index) {
++  STD_TORCH_CHECK(header_written_ && !closed_ && index >= 0 && size_t(index) < audio_streams_.size(),
++                  "Open audio transcode output before submitting frames");
++  auto& stream = audio_streams_[index];
++  STD_TORCH_CHECK(stream.transcode_source && copy_source_ && frame.nb_samples > 0 &&
++                  frame.sample_rate == stream.in_sample_rate && get_num_channels(frame) == stream.in_num_channels,
++                  "Dynamic audio rate/channel count is not supported");
++  // The reused FIFO allocates frames with canonical layouts. Reject other
++  // layouts explicitly rather than relabelling/reordering surround channels.
++  bool infer_layout = false;
++#if FFMPEG_HAS_CH_LAYOUT
++  AVChannelLayout canonical{};
++  av_channel_layout_default(&canonical, stream.in_num_channels);
++  infer_layout = frame.ch_layout.order == AV_CHANNEL_ORDER_UNSPEC && stream.in_num_channels <= 2;
++  int layout_matches = infer_layout ? 0 : av_channel_layout_compare(&canonical, &frame.ch_layout);
++  av_channel_layout_uninit(&canonical);
++  STD_TORCH_CHECK(layout_matches == 0, "Audio transcoding requires a canonical channel layout");
++#else
++  infer_layout = frame.channel_layout == 0 && stream.in_num_channels <= 2;
++  STD_TORCH_CHECK(infer_layout ||
++                  frame.channel_layout == uint64_t(av_get_default_channel_layout(stream.in_num_channels)),
++                  "Audio transcoding requires a canonical channel layout");
++#endif
++  int64_t pts = get_pts_or_dts(frame);
++  STD_TORCH_CHECK(pts != AV_NOPTS_VALUE, "Audio transcoding requires timestamps");
++  auto input_base = stream.transcode_source->time_base;
++  if (stream.input_first_pts == AV_NOPTS_VALUE) {
++    stream.input_first_pts = pts;
++    stream.input_format = frame.format;
++    AVRational sample_base{1, stream.out_sample_rate};
++    stream.last_encoded_av_frame_pts = subtract_copy_offset(av_rescale_q(pts, input_base, sample_base),
++        av_rescale_q(copy_origin_, copy_origin_time_base_, sample_base));
++  }
++  STD_TORCH_CHECK(frame.format == stream.input_format, "Dynamic audio sample format is not supported");
++  int64_t position = av_rescale_q(subtract_copy_offset(pts, stream.input_first_pts), input_base,
++      AVRational{1, stream.in_sample_rate});
++  int64_t tolerance = std::max<int64_t>(1, av_rescale_q_rnd(1, input_base,
++      AVRational{1, stream.in_sample_rate}, AV_ROUND_UP));
++  int64_t delta = subtract_copy_offset(position, stream.input_samples);
++  STD_TORCH_CHECK(delta >= -tolerance && delta <= tolerance, "Audio timestamp gap/overlap is not supported");
++  STD_TORCH_CHECK(stream.input_samples <= INT64_MAX - frame.nb_samples, "Audio sample count overflow");
++  stream.input_samples += frame.nb_samples;
++  UniqueAVFrame retained(av_frame_clone(&frame));
++  STD_TORCH_CHECK(retained, "Cannot retain audio frame");
++  if (infer_layout) {
++    set_default_channel_layout(*retained, stream.in_num_channels);
++  }
++  auto converted = maybe_convert_audio_av_frame(retained, stream);
++  AutoAVPacket packet;
++  encode_audio_frame_through_fifo(packet, converted, stream);
++}
++
+ void MultiStreamEncoder::add_samples(
+     const torch::stable::Tensor& samples,
+     int stream_index) {
+@@ -971,6 +1196,8 @@ void MultiStreamEncoder::encode_audio_frame(
+     AudioStream& audio_stream) {
+   if (av_frame != nullptr) {
+     av_frame->pts = audio_stream.last_encoded_av_frame_pts;
++    STD_TORCH_CHECK(audio_stream.last_encoded_av_frame_pts <= INT64_MAX - av_frame->nb_samples,
++                    "Encoded audio timestamp overflow");
+     audio_stream.last_encoded_av_frame_pts += av_frame->nb_samples;
+   }
+ 
+diff --git a/src/torchcodec/_core/Encoder.h b/src/torchcodec/_core/Encoder.h
+index e57d5a3..7c9b829 100644
+--- a/src/torchcodec/_core/Encoder.h
++++ b/src/torchcodec/_core/Encoder.h
+@@ -79,6 +79,12 @@ class FORCE_PUBLIC_VISIBILITY MultiStreamEncoder {
+   void set_transcode_metadata(int stream_index, const AVFrame& frame, AVRational time_base);
+   void set_transcode_transforms(int stream_index, std::vector<std::unique_ptr<Transform>> transforms);
+   void add_hardware_frame(const AVFrame& frame, int stream_index, int64_t pts, int64_t duration);
++  // Input format context remains alive until close; all registration precedes open.
++  void set_packet_copy(const AVFormatContext& source, int video_index, std::vector<int> indices,
++      bool copy_metadata, int64_t origin, AVRational origin_time_base);
++  void copy_packet(const AVPacket& packet);
++  void set_transcode_audio(int index, const AVStream& source, const std::string& codec);
++  void add_audio_frame(const AVFrame& frame, int index);
+   void close();
+ 
+  private:
+@@ -110,6 +116,11 @@ class FORCE_PUBLIC_VISIBILITY MultiStreamEncoder {
+     AVStream* av_stream = nullptr;
+     UniqueSwrContext swr_context;
+     UniqueAVAudioFifo av_audio_fifo;
++    const AVStream* transcode_source = nullptr;
++    std::string transcode_codec;
++    int64_t input_first_pts = AV_NOPTS_VALUE;
++    int64_t input_samples = 0;
++    int input_format = -1;
+   };
+ 
+   void initialize_video_stream(VideoStream& video_stream);
+@@ -147,6 +158,15 @@ class FORCE_PUBLIC_VISIBILITY MultiStreamEncoder {
+ 
+   std::unique_ptr<AVIOContextHolder> avio_context_holder_;
+   bool closed_ = false;
++  const AVFormatContext* copy_source_ = nullptr;
++  std::vector<int> copy_indices_;
++  std::map<int, AVStream*> copy_outputs_;
++  std::map<int, int64_t> copy_last_dts_;
++  int copy_video_index_ = -1;
++  bool copy_metadata_ = false;
++  int64_t copy_origin_ = 0;
++  AVRational copy_origin_time_base_{1, 1};
++  void initialize_packet_copy();
+ };
+ 
+ } // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/Transcode.cpp b/src/torchcodec/_core/Transcode.cpp
+index 65a53c4..ae13f0a 100644
+--- a/src/torchcodec/_core/Transcode.cpp
++++ b/src/torchcodec/_core/Transcode.cpp
+@@ -8,6 +8,8 @@
+ #include <array>
+ #include <climits>
+ #include <cmath>
++#include <deque>
++#include <algorithm>
+ 
+ namespace facebook::torchcodec {
+ namespace {
+@@ -26,7 +28,16 @@ TranscodeResult transcode_video(
+     const std::string& source, std::unique_ptr<AVIOContextHolder> output, const std::string& format,
+     const std::string& device, const std::string& codec, std::optional<int> width,
+     std::optional<int> height, std::optional<int> stream_index, int qp, bool drop_audio,
+-    std::vector<std::unique_ptr<Transform>> transforms) {
++    std::vector<std::unique_ptr<Transform>> transforms,
++    bool copy_audio, bool copy_subtitles,
++    std::vector<int64_t> audio_indices,
++    std::vector<int64_t> subtitle_indices,
++    std::vector<int64_t> attachment_indices,
++    bool copy_metadata, int64_t packet_buffer_limit,
++    bool encode_audio, const std::string& audio_codec,
++    std::optional<int> audio_rate,
++    std::optional<int> audio_channels,
++    std::optional<int> audio_bitrate) {
+   StableDevice target(device);
+   STD_TORCH_CHECK(target.type() == kStableCUDA, "Direct GPU transcoding requires a ROCm GPU device");
+   STD_TORCH_CHECK(codec == "h264_vaapi" || codec == "hevc_vaapi" || codec == "av1_vaapi",
+@@ -40,9 +51,40 @@ TranscodeResult transcode_video(
+   STD_TORCH_CHECK(selection.second == AVMEDIA_TYPE_VIDEO, "Select a video stream for transcoding");
+   const auto& container = demuxer.format_context();
+   for (unsigned i = 0; i < container->nb_streams; ++i) {
+-    STD_TORCH_CHECK(drop_audio || container->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO,
++    STD_TORCH_CHECK(drop_audio || copy_audio || encode_audio ||
++                    container->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO,
+                     "Video-only transcoding requires audio='drop' when the source contains audio");
+   }
++  STD_TORCH_CHECK(packet_buffer_limit > 0, "Packet buffer limit must be positive");
++  std::vector<int> copied;
++  auto select_copy = [&](bool enabled, const std::vector<int64_t>& requested, AVMediaType type) {
++    STD_TORCH_CHECK(enabled || requested.empty(), "Stream indices require the corresponding copy policy");
++    if (!enabled) {
++      return;
++    }
++    std::vector<int64_t> indices = requested;
++    if (indices.empty() && type != AVMEDIA_TYPE_ATTACHMENT) {
++      for (unsigned i = 0; i < container->nb_streams; ++i) {
++        if (container->streams[i]->codecpar->codec_type == type) {
++          indices.push_back(i);
++        }
++      }
++    }
++    for (int64_t index : indices) {
++      STD_TORCH_CHECK(index >= 0 && uint64_t(index) < container->nb_streams &&
++                      container->streams[index]->codecpar->codec_type == type, "Invalid copy stream index/type");
++      STD_TORCH_CHECK(std::find(copied.begin(), copied.end(), int(index)) == copied.end(), "Duplicate copy stream");
++      copied.push_back(int(index));
++      if (type != AVMEDIA_TYPE_ATTACHMENT) {
++        demuxer.add_packet_stream(int(index));
++      }
++    }
++  };
++  select_copy(copy_audio || encode_audio, audio_indices, AVMEDIA_TYPE_AUDIO);
++  select_copy(copy_subtitles, subtitle_indices, AVMEDIA_TYPE_SUBTITLE);
++  select_copy(true, attachment_indices, AVMEDIA_TYPE_ATTACHMENT);
++  std::deque<UniqueAVPacket> waiting_packets;
++  int64_t waiting_bytes = 0;
+   auto parameters = demuxer.get_codec_parameters(selection.first);
+   auto rotation = rotation_from_degrees(parameters.get_rotation());
+   if (rotation != Rotation::NONE) {
+@@ -59,17 +101,70 @@ TranscodeResult transcode_video(
+                   "Direct transcoding requires valid stream time base and frame rate metadata");
+   PacketDecoder decoder(parameters, target, 1, "vaapi_hip");
+   MultiStreamEncoder encoder;
++  struct AudioState {
++    std::unique_ptr<PacketDecoder> decoder;
++    int output_index;
++  };
++  std::map<int, AudioState> audio_states;
++  if (encode_audio) {
++    auto all_indices = copied;
++    for (int index : all_indices) {
++      auto* input = container->streams[index];
++      if (input->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
++        continue;
++      }
++      auto params = demuxer.get_codec_parameters(index);
++      int rate = params.codecpar->sample_rate;
++      int channels = get_num_channels(params.codecpar.get());
++      STD_TORCH_CHECK(rate > 0 && channels > 0 && channels <= AV_NUM_DATA_POINTERS,
++                      "Unsupported input audio rate/channel count");
++      int output_index = encoder.add_audio_stream(rate, channels, audio_bitrate, audio_channels, audio_rate);
++      encoder.set_transcode_audio(output_index, *input, audio_codec);
++      audio_states.emplace(index, AudioState{std::make_unique<PacketDecoder>(params, StableDevice(kStableCPU), 1),
++          output_index});
++      copied.erase(std::find(copied.begin(), copied.end(), index));
++    }
++  }
++  auto drain_audio = [&](AudioState& state) {
++    int count = 0;
++    while (true) {
++      UniqueAVFrame frame(av_frame_alloc());
++      STD_TORCH_CHECK(frame, "Cannot allocate audio frame");
++      int status = state.decoder->receive_frame(frame);
++      if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) {
++        return std::make_pair(count, status);
++      }
++      STD_TORCH_CHECK(status >= 0, "Audio decode failed: ", get_ffmpeg_error_string_from_error_code(status));
++      encoder.add_audio_frame(*frame, state.output_index);
++      ++count;
++    }
++  };
++  auto dispatch_packet = [&](const AVPacket& packet) {
++    auto found = audio_states.find(packet.stream_index);
++    if (found == audio_states.end()) {
++      encoder.copy_packet(packet);
++      return;
++    }
++    auto& state = found->second;
++    int status = state.decoder->send_packet(packet);
++    if (status == AVERROR(EAGAIN)) {
++      STD_TORCH_CHECK(drain_audio(state).first > 0, "Audio decoder made no progress");
++      status = state.decoder->send_packet(packet);
++    }
++    STD_TORCH_CHECK(status >= 0, "Cannot submit audio packet: ", get_ffmpeg_error_string_from_error_code(status));
++    drain_audio(state);
++  };
+   UniqueAVFrame pending;
+   std::array<int, 5> colors{};
+   int output_stream = -1;
+   AVRational source_ratio{0, 1};
+   int source_width = 0, source_height = 0, output_width = 0, output_height = 0;
+-  int64_t first_pts = AV_NOPTS_VALUE, pending_pts = AV_NOPTS_VALUE, duration_end = 0;
++  int64_t first_pts = AV_NOPTS_VALUE, timeline_origin = AV_NOPTS_VALUE, pending_pts = AV_NOPTS_VALUE, duration_end = 0;
+   int64_t count = 0, forwarded = 0, resized = 0;
+   bool drained = false;
+ 
+   auto submit = [&](int64_t duration) {
+-    int64_t pts = pending_pts == first_pts ? 0 : positive_difference(pending_pts, first_pts);
++    int64_t pts = pending_pts == timeline_origin ? 0 : positive_difference(pending_pts, timeline_origin);
+     STD_TORCH_CHECK(duration > 0 && pts <= INT64_MAX - duration && count < INT_MAX,
+                     "Transcode duration/frame count exceeds supported range");
+     encoder.add_hardware_frame(*pending, output_stream, pts, duration);
+@@ -145,6 +240,27 @@ TranscodeResult transcode_video(
+       }
+       colors = color_key(*frame);
+       first_pts = pts;
++      timeline_origin = first_pts;
++      // Keep earlier selected stream/chapter starts in the same nonnegative
++      // presentation timeline, rather than generating negative chapter times.
++      auto consider_start = [&](int64_t start, AVRational base) {
++        if (start != AV_NOPTS_VALUE && base.num > 0 && base.den > 0) {
++          timeline_origin = std::min(timeline_origin, av_rescale_q_rnd(start, base, time_base, AV_ROUND_DOWN));
++        }
++      };
++      for (int index : copied) {
++        auto* input = container->streams[index];
++        consider_start(input->start_time, input->time_base);
++      }
++      for (const auto& state : audio_states) {
++        auto* input = container->streams[state.first];
++        consider_start(input->start_time, input->time_base);
++      }
++      if (copy_metadata) {
++        for (unsigned i = 0; i < container->nb_chapters; ++i) {
++          consider_start(container->chapters[i]->start, container->chapters[i]->time_base);
++        }
++      }
+       output_stream = encoder.add_video_stream(output_height, output_width, av_q2d(frame_rate),
+           device, codec, std::nullopt, std::nullopt, std::nullopt,
+           std::map<std::string, std::string>{{"qp", std::to_string(qp)}});
+@@ -153,7 +269,13 @@ TranscodeResult transcode_video(
+       metadata->sample_aspect_ratio = output_ratio;
+       encoder.set_transcode_metadata(output_stream, *metadata, time_base);
+       encoder.set_transcode_transforms(output_stream, std::move(transforms));
++      encoder.set_packet_copy(*container, selection.first, copied, copy_metadata, timeline_origin, time_base);
+       encoder.open(format, std::move(output));
++      for (const auto& packet : waiting_packets) {
++        dispatch_packet(*packet);
++      }
++      waiting_packets.clear();
++      waiting_bytes = 0;
+     }
+     STD_TORCH_CHECK(frame->width == source_width && frame->height == source_height && color_key(*frame) == colors &&
+                     av_cmp_q(ratio, source_ratio) == 0,
+@@ -183,6 +305,22 @@ TranscodeResult transcode_video(
+   };
+ 
+   while (auto packet = demuxer.next_packet()) {
++    if (packet->stream_index != selection.first) {
++      if (output_stream >= 0) {
++        dispatch_packet(*packet);
++      } else {
++        int64_t bytes = sizeof(AVPacket) + packet->size;
++        for (int i = 0; i < packet->side_data_elems; ++i) {
++          STD_TORCH_CHECK(uint64_t(packet->side_data[i].size) <= uint64_t(INT64_MAX - bytes), "Packet size overflow");
++          bytes += packet->side_data[i].size;
++        }
++        STD_TORCH_CHECK(bytes <= packet_buffer_limit - waiting_bytes,
++                        "Leading copied packets exceed packet_buffer_limit before the first decoded video frame");
++        waiting_bytes += bytes;
++        waiting_packets.push_back(std::move(packet));
++      }
++      continue;
++    }
+     int status = decoder.send_packet(*packet);
+     if (status == AVERROR(EAGAIN)) {
+       STD_TORCH_CHECK(drain() > 0, "Transcode decoder made no progress");
+@@ -207,6 +345,16 @@ TranscodeResult transcode_video(
+   }
+   submit(last_duration);
+   pending.reset();
++  for (auto& entry : audio_states) {
++    auto& state = entry.second;
++    int status = state.decoder->send_eof();
++    if (status == AVERROR(EAGAIN)) {
++      STD_TORCH_CHECK(drain_audio(state).first > 0, "Audio decoder made no EOF progress");
++      status = state.decoder->send_eof();
++    }
++    STD_TORCH_CHECK(status >= 0 || status == AVERROR_EOF, "Cannot drain audio decoder");
++    STD_TORCH_CHECK(drain_audio(state).second == AVERROR_EOF, "Audio decoder did not drain completely");
++  }
+   encoder.close();
+   TranscodeResult ret{count, output_width, output_height, forwarded, resized, duration_end * av_q2d(time_base)};
+   return ret;
+diff --git a/src/torchcodec/_core/Transcode.h b/src/torchcodec/_core/Transcode.h
+index da730db..a2fed71 100644
+--- a/src/torchcodec/_core/Transcode.h
++++ b/src/torchcodec/_core/Transcode.h
+@@ -15,5 +15,14 @@ TranscodeResult transcode_video(
+     const std::string& source, std::unique_ptr<AVIOContextHolder> output, const std::string& format,
+     const std::string& device, const std::string& codec, std::optional<int> width,
+     std::optional<int> height, std::optional<int> stream_index, int qp, bool drop_audio,
+-    std::vector<std::unique_ptr<Transform>> transforms = {});
++    std::vector<std::unique_ptr<Transform>> transforms = {},
++    bool copy_audio = false, bool copy_subtitles = false,
++    std::vector<int64_t> audio_indices = {},
++    std::vector<int64_t> subtitle_indices = {},
++    std::vector<int64_t> attachment_indices = {},
++    bool copy_metadata = false, int64_t packet_buffer_limit = 67108864,
++    bool encode_audio = false, const std::string& audio_codec = "",
++    std::optional<int> audio_rate = std::nullopt,
++    std::optional<int> audio_channels = std::nullopt,
++    std::optional<int> audio_bitrate = std::nullopt);
+ } // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/custom_ops.cpp b/src/torchcodec/_core/custom_ops.cpp
+index ace1c22..bb6f41c 100644
+--- a/src/torchcodec/_core/custom_ops.cpp
++++ b/src/torchcodec/_core/custom_ops.cpp
+@@ -155,7 +155,10 @@ STABLE_TORCH_LIBRARY_FRAGMENT(torchcodec_ns, m) {
+       "streaming_encoder_add_frames(Tensor(a!) encoder, Tensor frames, int stream_index) -> ()");
+   m.def("_transcode_video_file_like(str source, int file_like_context, str format, str device, str codec, "
+         "int? width, int? height, int? stream_index, int qp, bool drop_audio, "
+-        "str transform_specs=\"\") -> (int, int, int, int, int, float)");
++        "str transform_specs=\"\", bool copy_audio=False, bool copy_subtitles=False, "
++        "int[] audio_indices=[], int[] subtitle_indices=[], int[] attachment_indices=[], "
++        "bool copy_metadata=False, int packet_buffer_limit=67108864, bool encode_audio=False, str audio_codec=\"\", "
++        "int? audio_rate=None, int? audio_channels=None, int? audio_bitrate=None) -> (int, int, int, int, int, float)");
+   m.def(
+       "streaming_encoder_add_samples(Tensor(a!) encoder, Tensor samples, int stream_index) -> ()");
+   m.def("set_nvdec_cache_capacity(int capacity) -> ()");
+@@ -2182,7 +2185,11 @@ TranscodeResult _transcode_video_file_like(
+     const std::string& source, int64_t file_like_context, const std::string& format,
+     const std::string& device, const std::string& codec, std::optional<int64_t> width,
+     std::optional<int64_t> height, std::optional<int64_t> stream_index, int64_t qp, bool drop_audio,
+-    const std::string& transform_specs) {
++    const std::string& transform_specs, bool copy_audio, bool copy_subtitles,
++    const std::vector<int64_t>& audio_indices, const std::vector<int64_t>& subtitle_indices,
++    const std::vector<int64_t>& attachment_indices, bool copy_metadata, int64_t packet_buffer_limit,
++    bool encode_audio, const std::string& audio_codec, std::optional<int64_t> audio_rate,
++    std::optional<int64_t> audio_channels, std::optional<int64_t> audio_bitrate) {
+   // Adopt callbacks before validation so Python context ownership cannot leak on errors.
+   auto io = adopt_file_like_context(file_like_context);
+   auto holder = std::make_unique<AVIOContextHolder>(std::move(io), true);
+@@ -2193,7 +2200,11 @@ TranscodeResult _transcode_video_file_like(
+   return transcode_video(source, std::move(holder), format, device, codec,
+       validate_optional_int64_to_int(width, "width"), validate_optional_int64_to_int(height, "height"),
+       validate_optional_int64_to_int(stream_index, "stream_index"), validate_int64_to_int(qp, "qp"),
+-      drop_audio, std::move(transforms));
++      drop_audio, std::move(transforms), copy_audio, copy_subtitles, audio_indices, subtitle_indices,
++      attachment_indices, copy_metadata, packet_buffer_limit, encode_audio, audio_codec,
++      validate_optional_int64_to_int(audio_rate, "audio_rate"),
++      validate_optional_int64_to_int(audio_channels, "audio_channels"),
++      validate_optional_int64_to_int(audio_bitrate, "audio_bitrate"));
+ }
+ 
+ int64_t streaming_encoder_add_audio_stream(
+diff --git a/src/torchcodec/encoders/_transcode.py b/src/torchcodec/encoders/_transcode.py
+index 7f20160..4ca23b9 100644
+--- a/src/torchcodec/encoders/_transcode.py
++++ b/src/torchcodec/encoders/_transcode.py
+@@ -30,7 +30,11 @@ class TranscodeResult:
+ 
+ 
+ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+-                    size=None, stream_index=None, qp=18, audio="error", transforms=None) -> TranscodeResult:
++                    size=None, stream_index=None, qp=18, audio="error", transforms=None,
++                    subtitles="drop", audio_streams=None, subtitle_streams=None, attachment_streams=None,
++                    metadata="drop", packet_buffer_limit=64 * 1024 * 1024,
++                    audio_codec=None, audio_sample_rate=None, audio_num_channels=None, audio_bit_rate=None
++                    ) -> TranscodeResult:
+     """Transcode one local progressive SDR or supported HDR stream on the GPU.
+ 
+     ``transforms`` accepts ordered Crop, CenterCrop, RandomCrop, Rotate, Resize
+@@ -42,11 +46,27 @@ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+     square-pixel output. Crop preserves pixel shape; quarter-turns invert it.
+     A positive ``qp`` explicitly selects VAAPI quantization; for HEVC, zero is
+     FFmpeg's automatic-quality sentinel and does not mean lossless encoding.
+-    Timestamps are rebased to zero while preserving their intervals, including
+-    variable frame rate. Colour metadata is preserved; no colour conversion or
++    A common timeline offset preserves relative stream intervals and variable
++    frame rate. Video starts at zero unless a selected stream or copied chapter
++    begins earlier; then its initial delay is retained. Colour metadata is preserved; no colour conversion or
+     frame-rate conversion is performed. ``audio='drop'`` explicitly permits
+     dropping audio; by default sources containing audio are rejected. Other
+-    streams, subtitles and unrelated container metadata are not copied.
++    streams are omitted unless explicitly selected. ``audio='copy'`` copies all
++    audio tracks by default; ``audio_streams`` selects absolute stream indices.
++    ``subtitles='copy'`` and ``subtitle_streams`` work similarly. Attachments
++    require explicit ``attachment_streams``. Copied tracks keep descriptive tags
++    and dispositions. ``metadata='copy'`` additionally copies container tags,
++    video labels and chapters, removing stale rotation/encoding statistics.
++    All copied timestamps and chapters use the video timeline's common offset;
++    negative preroll is retained where the muxer supports it. Automatic negative
++    timestamp shifting is disabled so chapter and packet timelines stay aligned.
++    Incompatible stream copies fail explicitly.
++    ``packet_buffer_limit`` bounds leading compressed packets until video setup.
++    ``audio='encode'`` instead decodes/re-encodes selected audio on the CPU with
++    preserved start offsets. Optional audio_codec/sample_rate/num_channels/bit_rate
++    select encoder settings (container codec default otherwise). Canonical channel
++    layouts and continuous timestamps are required; internal gaps/overlaps or
++    dynamic audio formats are rejected. Audio can outlast video; no shortest trim.
+     Output files must not exist. Failure removes only this call's new output.
+ 
+     Requires ENABLE_VAAPI_HIP=ON and TORCHCODEC_VAAPI_DEVICE matching the requested
+@@ -72,8 +92,31 @@ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+         target = torch.device("cuda", torch.cuda.current_device())
+     if codec not in {"h264_vaapi", "hevc_vaapi", "av1_vaapi"}:
+         raise ValueError("Choose h264_vaapi, hevc_vaapi or av1_vaapi")
+-    if audio not in {"error", "drop"}:
+-        raise ValueError("audio must be 'error' or 'drop'")
++    if audio not in {"error", "drop", "copy", "encode"}:
++        raise ValueError("audio must be 'error', 'drop', 'copy' or 'encode'")
++    if subtitles not in {"drop", "copy"} or metadata not in {"drop", "copy"}:
++        raise ValueError("subtitles and metadata must be 'drop' or 'copy'")
++    if type(packet_buffer_limit) is not int or not 0 < packet_buffer_limit < 2**63:
++        raise ValueError("packet_buffer_limit must be a positive 64-bit integer")
++
++    def indices(values, enabled, label):
++        if values is None:
++            return []
++        if not enabled or not isinstance(values, (list, tuple)) or not values:
++            raise ValueError(f"{label} requires a nonempty list/tuple and a copy policy")
++        if any(type(v) is not int or not 0 <= v < 2**31 for v in values) or len(set(values)) != len(values):
++            raise ValueError(f"{label} must contain unique nonnegative 32-bit stream indices")
++        return list(values)
++
++    audio_indices = indices(audio_streams, audio in {"copy", "encode"}, "audio_streams")
++    subtitle_indices = indices(subtitle_streams, subtitles == "copy", "subtitle_streams")
++    attachment_indices = indices(attachment_streams, True, "attachment_streams")
++    for label, value in [("audio_sample_rate", audio_sample_rate), ("audio_num_channels", audio_num_channels),
++                         ("audio_bit_rate", audio_bit_rate)]:
++        if value is not None and (audio != "encode" or type(value) is not int or not 0 < value < 2**31):
++            raise ValueError(f"{label} requires audio='encode' and a positive 32-bit integer")
++    if audio_codec is not None and (audio != "encode" or not isinstance(audio_codec, str) or not audio_codec):
++        raise ValueError("audio_codec requires audio='encode' and a nonempty codec name")
+     if type(qp) is not int or qp < 0 or qp > 2**31 - 1:
+         raise ValueError("qp must be a nonnegative 32-bit integer")
+     if stream_index is not None and (type(stream_index) is not int or not 0 <= stream_index < 2**31):
+@@ -94,19 +137,23 @@ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+         from torchcodec.transforms._decoder_transforms import _make_transform_specs
+         demuxer = Demuxer(source, streams="video" if stream_index is None else stream_index)
+         try:
+-            metadata = demuxer.streams[0].metadata
+-            transform_specs = _make_transform_specs(transforms, (metadata.height, metadata.width),
+-                pixel_aspect_ratio=metadata.pixel_aspect_ratio, rotation=metadata.rotation)
++            header_metadata = demuxer.streams[0].metadata
++            transform_specs = _make_transform_specs(transforms, (header_metadata.height, header_metadata.width),
++                pixel_aspect_ratio=header_metadata.pixel_aspect_ratio, rotation=header_metadata.rotation)
+         finally:
+             # Break Demuxer<->Stream ownership cycles, including invalid-plan errors.
+             demuxer.streams = ()
+-        del metadata, demuxer
++        del header_metadata, demuxer
+     operation = torch.ops.torchcodec_ns._transcode_video_file_like.default
+     # Exclusive creation protects source and previous results, including symlinks.
+     with destination.open("xb") as output:
+         try:
+             result = operation(str(source), create_file_like_context(output, True), output_format,
+-                               str(target), codec, width, height, stream_index, qp, audio == "drop", transform_specs)
++                               str(target), codec, width, height, stream_index, qp, audio == "drop", transform_specs,
++                               audio == "copy", subtitles == "copy", audio_indices, subtitle_indices,
++                               attachment_indices, metadata == "copy", packet_buffer_limit,
++                               audio == "encode", audio_codec or "", audio_sample_rate,
++                               audio_num_channels, audio_bit_rate)
+         except BaseException:
+             output.close()
+             destination.unlink()
+diff --git a/test/test_vaapi_hip_streams.py b/test/test_vaapi_hip_streams.py
+new file mode 100644
+index 0000000..10fb3b8
+--- /dev/null
++++ b/test/test_vaapi_hip_streams.py
+@@ -0,0 +1,364 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""Opt-in compressed stream preservation beside direct GPU video transcoding."""
++import gc
++import json
++import os
++import subprocess
++from pathlib import Path
++
++import pytest
++from torchcodec.encoders import transcode_video
++from torchcodec.transforms import ResizeAspect
++
++pytestmark = pytest.mark.skipif(not os.environ.get('TORCHCODEC_TEST_VAAPI_HIP'), reason='Opt-in HIP test')
++DEVICE = os.environ.get('TORCHCODEC_HIP_TEST_DEVICE', 'cuda:0')
++
++
++def run(args):
++    return subprocess.run([str(x) for x in args], capture_output=True, check=True).stdout
++
++
++def probe(path):
++    return json.loads(run(['ffprobe', '-v', 'error', '-show_streams', '-show_packets', '-show_chapters',
++                          '-show_format', '-show_data_hash', 'sha256', '-of', 'json', path]))
++
++
++@pytest.fixture(scope='module')
++def clips(tmp_path_factory):
++    root = tmp_path_factory.mktemp('stream-fixtures')
++    (root / 'subtitle.srt').write_text('1\n00:00:00,500 --> 00:00:01,500\nHello stream copy\n')
++    (root / 'attachment.txt').write_text('Preserved attachment\n')
++    (root / 'chapters.txt').write_text(';FFMETADATA1\ntitle=Fixture\ncomment=Container note\n'
++        '[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=Chapter One\n')
++    result = {}
++    for name, offset in [('normal', 0), ('early_audio', 0.5)]:
++        dest = root / f'{name}.mkv'
++        run(['ffmpeg', '-nostdin', '-v', 'error', '-itsoffset', str(offset), '-f', 'lavfi', '-i',
++             'testsrc2=size=320x192:rate=10:duration=2', '-f', 'lavfi', '-i',
++             'sine=frequency=440:sample_rate=48000:duration=2', '-itsoffset', '0.375', '-f', 'lavfi', '-i',
++             'sine=frequency=880:sample_rate=44100:duration=2', '-i', root / 'subtitle.srt',
++             '-i', root / 'chapters.txt', '-map', '0:v', '-map', '1:a', '-map', '2:a', '-map', '3:s',
++             '-map_metadata', '4', '-map_chapters', '4', '-c:v', 'libx264', '-threads', '1', '-bf', '2',
++             '-pix_fmt', 'yuv420p', '-c:a', 'flac', '-c:s', 'srt', '-metadata:s:a:0', 'language=eng',
++             '-metadata:s:a:0', 'title=Main', '-metadata:s:a:1', 'language=fin', '-metadata:s:a:1', 'title=Delayed',
++             '-metadata:s:s:0', 'language=eng', '-disposition:a:0', 'default', '-disposition:a:1', '0',
++             '-disposition:s:0', 'forced', '-attach', root / 'attachment.txt',
++             '-metadata:s:t', 'mimetype=text/plain', dest])
++        result[name] = dest
++    aac = root / 'aac.mp4'
++    run(['ffmpeg', '-nostdin', '-v', 'error', '-i', result['normal'], '-map', '0:v', '-map', '0:a:0',
++         '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', aac])
++    result['aac'] = aac
++    return result
++
++
++def packets(info, index):
++    return [p for p in info['packets'] if p['stream_index'] == index]
++
++
++def compare_copied(source, output, mapping):
++    # Muxers may shift ALL streams together to avoid negative timestamps.
++    src_video = packets(source, 0)
++    dst_video = packets(output, 0)
++    shift = min(float(p['pts_time']) for p in dst_video) - min(float(p['pts_time']) for p in src_video)
++    for original_index, output_index in mapping:
++        before = packets(source, original_index)
++        after = packets(output, output_index)
++        assert len(before) == len(after)
++        assert [p['data_hash'] for p in before] == [p['data_hash'] for p in after]
++        for a, b in zip(before, after):
++            for k in ['pts_time', 'dts_time']:
++                if k in a:
++                    assert abs(float(b[k]) - float(a[k]) - shift) < 0.0011, (a, b, shift)
++            if 'duration_time' in a:
++                assert abs(float(b['duration_time']) - float(a['duration_time'])) < 0.0011
++        for key in ['language', 'title']:
++            assert source['streams'][original_index].get('tags', {}).get(key) == \
++                output['streams'][output_index].get('tags', {}).get(key)
++        assert source['streams'][original_index]['disposition'] == output['streams'][output_index]['disposition']
++
++
++@pytest.mark.parametrize('geometry', [False, True])
++def test_copy_all(clips, tmp_path, geometry):
++    dest = tmp_path / 'copied.mkv'
++    result = transcode_video(clips['normal'], dest, device=DEVICE, audio='copy', subtitles='copy',
++                             attachment_streams=[4], metadata='copy',
++                             transforms=[ResizeAspect((256, 256))] if geometry else None)
++    before, after = probe(clips['normal']), probe(dest)
++    assert result.num_frames == 20 and len(after['streams']) == 5
++    compare_copied(before, after, [(1, 1), (2, 2), (3, 3)])
++    assert after['format']['tags']['title'] == 'Fixture'
++    assert after['format']['tags']['COMMENT'] == 'Container note'
++    assert after['chapters'][0]['tags']['title'] == 'Chapter One'
++    assert float(after['chapters'][0]['start_time']) == 0
++    assert after['streams'][4]['extradata_hash'] == before['streams'][4]['extradata_hash']
++
++
++def test_selected_audio(clips, tmp_path):
++    dest = tmp_path / 'selected.mkv'
++    transcode_video(clips['normal'], dest, device=DEVICE, audio='copy', audio_streams=[2])
++    before, after = probe(clips['normal']), probe(dest)
++    assert len(after['streams']) == 2 and not after['chapters']
++    compare_copied(before, after, [(2, 1)])
++    assert 'title' not in after['format']['tags']
++
++
++def test_early_audio(clips, tmp_path):
++    dest = tmp_path / 'early.mkv'
++    transcode_video(clips['early_audio'], dest, device=DEVICE, audio='copy', subtitles='copy')
++    compare_copied(probe(clips['early_audio']), probe(dest), [(1, 1), (2, 2), (3, 3)])
++
++
++def test_aac_copy(clips, tmp_path):
++    dest = tmp_path / 'aac.mp4'
++    transcode_video(clips['aac'], dest, device=DEVICE, audio='copy')
++    compare_copied(probe(clips['aac']), probe(dest), [(1, 1)])
++    before, after = probe(clips['aac']), probe(dest)
++    assert packets(before, 1)[0].get('side_data_list') == packets(after, 1)[0].get('side_data_list')
++    for path in [clips['aac'], dest]:
++        raw = run(['ffmpeg', '-v', 'error', '-i', path, '-map', '0:a', '-f', 'f32le', '-'])
++        if path == clips['aac']:
++            original = raw
++        else:
++            assert raw == original
++
++
++@pytest.mark.parametrize('options', [
++    {'audio_streams': [1]}, {'audio': 'copy', 'audio_streams': [3]},
++    {'audio': 'copy', 'audio_streams': [1, 1]}, {'subtitles': 'copy', 'subtitle_streams': [1]},
++    {'attachment_streams': [1]}, {'packet_buffer_limit': 1},
++    {'audio': 'copy', 'packet_buffer_limit': 1},
++])
++def test_bad_selection(clips, tmp_path, options):
++    dest = tmp_path / 'rejected.mkv'
++    with pytest.raises((ValueError, RuntimeError)):
++        transcode_video(clips['early_audio'], dest, device=DEVICE, **options)
++    assert not dest.exists()
++
++
++def test_incompatible_container(clips, tmp_path):
++    dest = tmp_path / 'incompatible.mp4'
++    with pytest.raises(RuntimeError):
++        transcode_video(clips['normal'], dest, device=DEVICE, audio='drop', subtitles='copy')
++    assert not dest.exists()
++
++
++def test_fd_cleanup(clips, tmp_path):
++    gc.collect()
++    initial = len(list(Path('/proc/self/fd').iterdir()))
++    for i in range(6):
++        transcode_video(clips['normal'], tmp_path / f'fd-{i}.mkv', device=DEVICE, audio='copy')
++    gc.collect()
++    assert len(list(Path('/proc/self/fd').iterdir())) <= initial + 2
++
++
++@pytest.mark.parametrize('early', [False, True])
++def test_audio_reencode_lossless(clips, tmp_path, early):
++    source = clips['early_audio' if early else 'normal']
++    dest = tmp_path / 'encoded-flac.mkv'
++    transcode_video(source, dest, device=DEVICE, audio='encode', audio_codec='flac',
++                   subtitles='copy', metadata='copy')
++    before, after = probe(source), probe(dest)
++    assert len(after['streams']) == 4
++    assert [s['codec_name'] for s in after['streams'][1:3]] == ['flac', 'flac']
++    video_shift = min(float(p['pts_time']) for p in packets(after, 0)) - \
++        min(float(p['pts_time']) for p in packets(before, 0))
++    for index in [1, 2]:
++        original = run(['ffmpeg', '-v', 'error', '-i', source, '-map', f'0:{index}', '-f', 's16le', '-'])
++        actual = run(['ffmpeg', '-v', 'error', '-i', dest, '-map', f'0:{index}', '-f', 's16le', '-'])
++        assert actual == original
++        assert abs(float(packets(after, index)[0]['pts_time']) -
++                   float(packets(before, index)[0]['pts_time']) - video_shift) < 0.0011
++        assert before['streams'][index]['tags']['language'] == after['streams'][index]['tags']['language']
++    # Audio track2 outlasts the video in the normal fixture: preserve its tail.
++    assert len(packets(after, 2)) > 0
++    compare_copied(before, after, [(3, 3)])
++
++
++@pytest.mark.parametrize('codec,container', [('aac', 'mp4'), ('flac', 'mkv')])
++def test_audio_reencode_resample(clips, tmp_path, codec, container):
++    import torch
++    source = clips['normal']
++    dest = tmp_path / f'encoded.{container}'
++    transcode_video(source, dest, device=DEVICE, audio='encode', audio_streams=[2], audio_codec=codec,
++                   audio_sample_rate=48000, audio_num_channels=2, audio_bit_rate=128000)
++    reference = tmp_path / f'reference.{container}'
++    run(['ffmpeg', '-nostdin', '-v', 'error', '-i', source, '-map', '0:2', '-c:a', codec,
++         '-ar', '48000', '-ac', '2', '-b:a', '128k', reference])
++    actual = run(['ffmpeg', '-v', 'error', '-i', dest, '-map', '0:a', '-f', 'f32le', '-'])
++    expected = run(['ffmpeg', '-v', 'error', '-i', reference, '-map', '0:a', '-f', 'f32le', '-'])
++    a = torch.frombuffer(bytearray(actual), dtype=torch.float32)
++    b = torch.frombuffer(bytearray(expected), dtype=torch.float32)
++    assert a.numel() == b.numel()
++    torch.testing.assert_close(a, b, atol=0.0001, rtol=0.001)
++    info = probe(dest)
++    assert info['streams'][1]['sample_rate'] == '48000' and info['streams'][1]['channels'] == 2
++    first_audio = float(packets(info, 1)[0]['pts_time'])
++    # AAC priming precedes audible content by1024 samples. FLAC has no priming.
++    expected_first = 0.375 - (1024 / 48000 if codec == 'aac' else 0)
++    assert abs(first_audio - expected_first) < 0.0011
++    assert float(info['format']['duration']) > 2.3
++
++
++@pytest.mark.parametrize('options', [
++    {'audio_codec': 'aac'}, {'audio_sample_rate': 48000},
++    {'audio': 'encode', 'audio_codec': 'not_a_codec'},
++    {'audio': 'encode', 'audio_num_channels': 0}, {'audio': 'encode', 'audio_bit_rate': -1},
++])
++def test_bad_audio_encode_options(clips, tmp_path, options):
++    dest = tmp_path / 'bad-audio.mkv'
++    with pytest.raises((ValueError, RuntimeError)):
++        transcode_video(clips['normal'], dest, device=DEVICE, **options)
++    assert not dest.exists()
++
++
++@pytest.mark.parametrize('container', ['mp4', 'mkv'])
++def test_aac_preroll_chapters_and_tail(clips, tmp_path, container):
++    import torch
++    import torch.nn.functional as F
++    torch.set_num_threads(1)
++    source = tmp_path / 'short-noise.mkv'
++    run(['ffmpeg', '-nostdin', '-v', 'error', '-i', clips['normal'], '-f', 'lavfi', '-i',
++         'anoisesrc=color=pink:seed=23:amplitude=0.1:r=48000:d=0.233', '-map', '0:v', '-map', '1:a',
++         '-map_metadata', '0', '-map_chapters', '0', '-c:v', 'copy', '-c:a', 'flac', source])
++    dest = tmp_path / f'short-aac.{container}'
++    transcode_video(source, dest, device=DEVICE, audio='encode', audio_codec='aac',
++                   audio_bit_rate=128000, metadata='copy')
++    info = probe(dest)
++    video_pts = min(float(p['pts_time']) for p in packets(info, 0))
++    assert abs(video_pts - float(info['chapters'][0]['start_time'])) < 0.0011
++    before = torch.frombuffer(bytearray(run(['ffmpeg', '-v', 'error', '-i', source, '-map', '0:a',
++                                            '-f', 'f32le', '-'])), dtype=torch.float32)
++    actual = torch.frombuffer(bytearray(run(['ffmpeg', '-v', 'error', '-i', dest, '-map', '0:a',
++                                            '-f', 'f32le', '-'])), dtype=torch.float32)
++    lag = int(F.conv1d(actual[:6048][None, None], before[:4000][None, None]).flatten().argmax())
++    frames = json.loads(run(['ffprobe', '-v', 'error', '-select_streams', 'a:0', '-show_frames', '-of', 'json', dest]))
++    first_time = float(frames['frames'][0]['pts_time'])
++    assert abs(first_time + lag / 48000 - video_pts) < 0.0011
++    assert actual.numel() - lag >= before.numel(), 'Final real audio samples were truncated'
++    # Noise has no periodic ambiguity: alignment and retained final partial frame
++    # are checked independently of packet duration or encoder metadata claims.
++    reference = tmp_path / 'noise-reference.mp4'
++    run(['ffmpeg', '-nostdin', '-v', 'error', '-i', source, '-map', '0:a', '-c:a', 'aac', '-b:a', '128k', reference])
++    expected = torch.frombuffer(bytearray(run(['ffmpeg', '-v', 'error', '-i', reference, '-f', 'f32le', '-'])),
++                                dtype=torch.float32)
++    # Compare with the independent encoder reference rather than imposing a
++    # quality threshold on AAC's intentionally lossy encoding of broadband noise.
++    torch.testing.assert_close(actual[lag:lag + expected.numel()], expected, atol=0.0001, rtol=0.001)
++
++
++def test_audio_gap_rejected(clips, tmp_path):
++    source = tmp_path / 'gap.mkv'
++    run(['ffmpeg', '-nostdin', '-v', 'error', '-i', clips['normal'], '-map', '0:v', '-map', '0:a:0',
++         '-af', 'aselect=not(between(t\\,0.8\\,1.2))', '-c:v', 'copy', '-c:a', 'pcm_s16le', source])
++    dest = tmp_path / 'gap-output.mkv'
++    with pytest.raises(RuntimeError, match='gap/overlap'):
++        transcode_video(source, dest, device=DEVICE, audio='encode', audio_codec='flac')
++    assert not dest.exists()
++
++
++def test_canonical_surround_lossless(clips, tmp_path):
++    source = tmp_path / 'surround.mkv'
++    run(['ffmpeg', '-nostdin', '-v', 'error', '-i', clips['normal'], '-f', 'lavfi', '-i',
++         'aevalsrc=sin(440*2*PI*t)|sin(550*2*PI*t)|sin(660*2*PI*t)|sin(110*2*PI*t)|'
++         'sin(770*2*PI*t)|sin(880*2*PI*t):s=48000:d=0.233:c=5.1',
++         '-map', '0:v', '-map', '1:a', '-c:v', 'copy', '-c:a', 'flac', '-sample_fmt', 's16', source])
++    dest = tmp_path / 'surround-output.mkv'
++    transcode_video(source, dest, device=DEVICE, audio='encode', audio_codec='flac')
++    assert probe(dest)['streams'][1]['channels'] == 6
++    assert run(['ffmpeg', '-v', 'error', '-i', source, '-map', '0:a', '-f', 's16le', '-']) == \
++        run(['ffmpeg', '-v', 'error', '-i', dest, '-map', '0:a', '-f', 's16le', '-'])
++
++
++def test_aac_transport_to_mp4(clips, tmp_path):
++    source = tmp_path / 'source.ts'
++    run(['ffmpeg', '-nostdin', '-v', 'error', '-i', clips['normal'], '-map', '0:v', '-map', '0:a:0',
++         '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', source])
++    dest = tmp_path / 'from-transport.mp4'
++    transcode_video(source, dest, device=DEVICE, audio='copy')
++    # ADTS headers legitimately change during MP4 bitstream adaptation. Compare
++    # decoded PCM instead of requiring the compressed packet bytes to match.
++    before = run(['ffmpeg', '-v', 'error', '-i', source, '-map', '0:a', '-f', 'f32le', '-'])
++    after = run(['ffmpeg', '-v', 'error', '-i', dest, '-map', '0:a', '-f', 'f32le', '-'])
++    assert after == before
++    info = probe(dest)
++    assert info['streams'][1]['codec_name'] == 'aac'
++
++
++def test_opus_copy(clips, tmp_path):
++    source = tmp_path / 'source-opus.mkv'
++    run(['ffmpeg', '-nostdin', '-v', 'error', '-i', clips['normal'], '-map', '0:v', '-map', '0:a:0',
++         '-c:v', 'copy', '-c:a', 'libopus', '-b:a', '96k', source])
++    dest = tmp_path / 'copied-opus.mkv'
++    transcode_video(source, dest, device=DEVICE, audio='copy')
++    before, after = probe(source), probe(dest)
++    compare_copied(before, after, [(1, 1)])
++    assert run(['ffmpeg', '-v', 'error', '-i', source, '-map', '0:a', '-f', 'f32le', '-']) == \
++        run(['ffmpeg', '-v', 'error', '-i', dest, '-map', '0:a', '-f', 'f32le', '-'])
++
++
++def test_24bit_flac_precision(clips, tmp_path):
++    source = tmp_path / 'pcm24.mkv'
++    run(['ffmpeg', '-nostdin', '-v', 'error', '-i', clips['normal'], '-f', 'lavfi', '-i',
++         'anoisesrc=color=pink:seed=41:amplitude=0.1:r=48000:d=0.233', '-map', '0:v', '-map', '1:a',
++         '-c:v', 'copy', '-c:a', 'pcm_s24le', source])
++    dest = tmp_path / 'flac24.mkv'
++    transcode_video(source, dest, device=DEVICE, audio='encode', audio_codec='flac')
++    assert probe(dest)['streams'][1]['bits_per_raw_sample'] == '24'
++    assert run(['ffmpeg', '-v', 'error', '-i', source, '-map', '0:a', '-f', 's32le', '-']) == \
++        run(['ffmpeg', '-v', 'error', '-i', dest, '-map', '0:a', '-f', 's32le', '-'])
++
++
++def test_early_audio_chapter_copy(clips, tmp_path):
++    dest = tmp_path / 'early-chapters.mkv'
++    transcode_video(clips['early_audio'], dest, device=DEVICE, audio='copy', metadata='copy')
++    before, after = probe(clips['early_audio']), probe(dest)
++    compare_copied(before, after, [(1, 1), (2, 2)])
++    assert float(after['chapters'][0]['start_time']) == 0
++    assert abs(min(float(p['pts_time']) for p in packets(after, 0)) - 0.5) < 0.0011
++
++
++def test_nonzero_start(clips, tmp_path):
++    source = tmp_path / 'nonzero.mkv'
++    run(['ffmpeg', '-nostdin', '-v', 'error', '-i', clips['normal'], '-map', '0:v', '-map', '0:a',
++         '-c', 'copy', '-output_ts_offset', '5', source])
++    dest = tmp_path / 'rebased.mkv'
++    transcode_video(source, dest, device=DEVICE, audio='copy')
++    compare_copied(probe(source), probe(dest), [(1, 1), (2, 2)])
++    assert min(float(p['pts_time']) for p in packets(probe(dest), 0)) == 0
++
++
++@pytest.mark.parametrize('codec', ['ass', 'webvtt'])
++def test_other_subtitle_copy(clips, tmp_path, codec):
++    source = tmp_path / f'{codec}.mkv'
++    run(['ffmpeg', '-nostdin', '-v', 'error', '-i', clips['normal'], '-map', '0:v', '-map', '0:s',
++         '-c:v', 'copy', '-c:s', codec, source])
++    dest = tmp_path / f'copy-{codec}.mkv'
++    transcode_video(source, dest, device=DEVICE, subtitles='copy')
++    compare_copied(probe(source), probe(dest), [(1, 1)])
++
++
++def test_vfr_audio_copy(clips, tmp_path):
++    source = tmp_path / 'vfr.mkv'
++    run(['ffmpeg', '-nostdin', '-v', 'error', '-i', clips['normal'], '-map', '0:v', '-map', '0:a',
++         '-vf', 'setpts=if(lt(N\\,10)\\,N\\,2*N-10)/(10*TB)', '-fps_mode', 'vfr',
++         '-c:v', 'libx264', '-threads', '1', '-c:a', 'copy', source])
++    dest = tmp_path / 'vfr-copy.mkv'
++    transcode_video(source, dest, device=DEVICE, audio='copy')
++    before, after = probe(source), probe(dest)
++    compare_copied(before, after, [(1, 1), (2, 2)])
++    assert sorted(p['pts_time'] for p in packets(before, 0)) == sorted(p['pts_time'] for p in packets(after, 0))
++
++
++@pytest.mark.parametrize('codec,container', [('aac', 'mp4'), ('libopus', 'mkv')])
++def test_decode_audio_priming_and_discard(clips, tmp_path, codec, container):
++    source = tmp_path / f'compressed-input.{container}'
++    run(['ffmpeg', '-nostdin', '-v', 'error', '-i', clips['normal'], '-map', '0:v', '-map', '0:a:0',
++         '-c:v', 'copy', '-c:a', codec, '-b:a', '96k', source])
++    dest = tmp_path / 'decoded-audio.mkv'
++    transcode_video(source, dest, device=DEVICE, audio='encode', audio_codec='pcm_f32le')
++    before = run(['ffmpeg', '-v', 'error', '-i', source, '-map', '0:a', '-f', 'f32le', '-'])
++    after = run(['ffmpeg', '-v', 'error', '-i', dest, '-map', '0:a', '-f', 'f32le', '-'])
++    assert before == after, 'Decoder priming/discard handling or audio tail differs from FFmpeg'
+diff --git a/tools/vaapi/README.md b/tools/vaapi/README.md
+index f219159..eb732d3 100644
+--- a/tools/vaapi/README.md
++++ b/tools/vaapi/README.md
+@@ -710,3 +710,58 @@ workloads, not a rerun of the full res_1 or res_4 throughput baselines.
+ See torchcodec_tests/res_6 for the tested wheel, all nine patches, sources, commands,
+ inputs/outputs, logs, numeric references and checksums. Runtime uses FFmpeg6.1.1
+ and31c3b0b; newer nightly5d9dc35 is checked for patch application only.
++
++
++## Audio, subtitle and container stream handling
++
++Direct transcoding accepts explicit stream preservation policies:
++
++```python
++transcode_video("input.mkv", "output.mkv", device="cuda:0",
++               audio="copy", subtitles="copy", metadata="copy")
++transcode_video("input.mkv", "output.mp4", device="cuda:0",
++               audio="encode", audio_streams=[2], audio_codec="aac",
++               audio_sample_rate=48000, audio_num_channels=2, audio_bit_rate=128000)
++```
++
++Audio defaults to `error` when present; `drop` remains explicit. Subtitle and
++container metadata defaults remain `drop`. Copy/encode selects all audio tracks
++unless `audio_streams` supplies nonempty absolute input indices. `subtitle_streams`
++works similarly with `subtitles="copy"`. Attachments require explicit absolute
++`attachment_streams`; additional video tracks/cover art, data streams and programs
++are not implicitly copied. No subtitle codec conversion is performed. Unsupported
++selected codecs/containers fail and the wrapper removes only its new output.
++
++Copy operates on compressed packets in the same native muxer as GPU video: no
++CPU video staging or audio GPU transfer. Extradata/packet side data and descriptive
++track labels/dispositions are retained. The muxer may adapt elementary bitstreams
++(e.g. AAC ADTS to MP4); compressed byte identity is not promised across all formats.
++`metadata="copy"` adds global descriptive tags, video labels and shifted chapters;
++stale rotation/duration/encoding statistics are omitted. Metadata serialization is
++container-dependent, not a guarantee of every original field or byte identity.
++
++One common rational offset preserves relative stream timing. Earlier selected
++stream/chapter starts are retained, so video need not begin at zero. Origin rounds
++down to the video time base; packet/chapter times round to their destination time
++bases. Automatic negative-timestamp shifting is disabled to keep chapters aligned.
++Codec preroll/negative DTS remain when supported; incompatible muxing fails. There
++is no implicit shortest-stream truncation. `TranscodeResult.duration_seconds` is
++the end of the last video frame, not necessarily the container/audio duration.
++Leading compressed packets are bounded by `packet_buffer_limit` (64MiB default)
++until first-frame video setup; exceeding the bound rejects instead of dropping.
++
++`audio="encode"` runs CPU decode -> resample -> FIFO -> audio encoding while video
++stays on the GPU. It preserves initial audio offsets and drains decoder/resampler,
++FIFO and codec tails. Codec defaults to the container default; rate/channel count
++remain unchanged unless requested. Compatible input sample formats are preferred;
++FLAC transcode preserves supported integer precision up to24bits. Encoding may
++otherwise change precision according to the codec's selected format. Canonical
++channel layouts are required (e.g. named5.1); unspecified mono/stereo use conventional
++layouts. Noncanonical/unknown surround ordering, dynamic rate/layout/sample format,
++missing timestamps and internal audio gaps/overlaps are rejected. Timestamp
++continuity allows the input clock's quantization uncertainty, not accumulated drift.
++Audio conversion, gap filling and silence trimming are never implicit.
++
++Runtime validation uses the isolated `torchcodec_streams_dev/work/test-venv`,
++FFmpeg6.1.1, W7900/gfx1100 and MI210/gfx90a. Existing HEVC/AV1 alignment and HDR
++restrictions remain. Asynchronous pipelining is a separate subsequent stage.
+-- 
+2.43.0
+
