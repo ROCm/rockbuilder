@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Sat, 05 Dec 2026 21:38:40 -0000
+Subject: [PATCH] Support LLVM 24 address and wave-size syntax
+
+AOTriton gfx1201 compilation failed before codegen.
+
+Reason:
+- New MLIR prints core address spaces as
+  #fly.address_space<global>. The normalizer only
+  recognized the former assembly spelling.
+- rocdl-attach-target replaces wave64 with wavesize.
+
+Fix:
+- Accept both attribute spellings and preserve
+  target-specific address-space attributes.
+- Probe the linked pass parser for wavesize and
+  retain wave64 on older MLIR. Propagate other
+  parser errors. Preserve the requested wave size.
+
+Testing:
+- Eight normalization and wave-size cases pass
+  with the installed LLVM 24 SDK on nicki.
+- The formerly failing gfx1201 kernel compiles
+  with the companion link and AOTriton fixes.
+
+Compiler versions:
+- Both compared SDKs report LLVM 24.0.0git.
+  This is not an LLVM 23 versus 24 comparison.
+- TheRock 10.2.0 installed on nicki reports:
+  Upstream LLVM revision:
+  bdc35841c97ff51400273b91d7bc05c96e19c2d9
+  Clang +PATCHED identifier:
+  40a5e32542cf4f880ebac8b1a243d9150ee8f984
+- TheRock dev SDK rocm_dev_10_4_0_36db79a reports:
+  Upstream LLVM revision:
+  d196b6e0be625ae654e4d7e06bbeba0e380b51f4
+  Clang +PATCHED identifier:
+  37e297d5037950fdddb8f375aa6f0755cd6e7bb0
+- Runtime compiler checks used the dev SDK.
+  The 10.2.0 comparison inspected headers, source
+  and ELF-tool output only. No 10.2.0 rebuild or
+  kernel runtime validation was performed.
+- Installed 10.2.0 MLIR uses Boolean wave64.
+  Dev MLIR uses integer wavesize=32 or 64.
+  The parser probe preserves both interfaces.
+- Dev Fly attributes print as
+  #fly.address_space<global>. The fix also accepts
+  the former #fly<address_space global> spelling.
+  No first-changing upstream commit is identified.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+diff --git a/python/flydsl/compiler/backends/rocm.py b/python/flydsl/compiler/backends/rocm.py
+index ec53c32..df56987 100644
+--- a/python/flydsl/compiler/backends/rocm.py
++++ b/python/flydsl/compiler/backends/rocm.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # Copyright (c) 2025 FlyDSL Project Contributors
+ 
++from functools import lru_cache
+ from typing import List, Tuple
+ 
+ from ...runtime.device import get_rocm_arch, get_warp_size
+@@ -8,6 +9,22 @@ from ...utils import env
+ from .base import AOTRuntimeConfig, BaseBackend, GPUTarget
+ 
+ 
++@lru_cache(maxsize=2)
++def _rocdl_wave_options(warp_size: int) -> dict:
++    """Select the wave-size option supported by the linked MLIR."""
++    from ..._mlir import ir
++    from ..._mlir.passmanager import PassManager
++
++    with ir.Context():
++        try:
++            PassManager.parse(f"builtin.module(rocdl-attach-target{{wavesize={warp_size}}})")
++        except ValueError as error:
++            if "no such option wavesize" not in str(error):
++                raise
++            return {"wave64": "true" if warp_size == 64 else "false"}
++    return {"wavesize": warp_size}
++
++
+ def _ktrace_tracing_enabled(compile_hints: dict) -> bool:
+     if "ktrace" in compile_hints:
+         return bool(compile_hints["ktrace"])
+@@ -81,7 +98,7 @@ class RocmBackend(BaseBackend):
+             "module": "",
+             "triple": "amdgcn-amd-amdhsa",
+             "unsafe-math": "true" if compile_hints.get("unsafe_fp_math") else "false",
+-            "wave64": "true" if get_warp_size(chip) == 64 else "false",
++            **_rocdl_wave_options(get_warp_size(chip)),
+         }
+ 
+         ktrace_fragments = []
+diff --git a/python/flydsl/expr/typing.py b/python/flydsl/expr/typing.py
+index f1dc9f2..b0a4b9c 100644
+--- a/python/flydsl/expr/typing.py
++++ b/python/flydsl/expr/typing.py
+@@ -432,7 +432,11 @@ def address_space_from_attr(address_space):
+ 
+     text = str(address_space)
+     for candidate in AddressSpace:
+-        if text == str(candidate) or text == f"#fly<address_space {candidate}>":
++        if text in (
++            str(candidate),
++            f"#fly<address_space {candidate}>",
++            f"#fly.address_space<{candidate}>",
++        ):
+             return candidate
+     return address_space
+ 
+diff --git a/tests/unit/test_address_space_normalization.py b/tests/unit/test_address_space_normalization.py
+new file mode 100644
+index 0000000..b25e2b4
+--- /dev/null
++++ b/tests/unit/test_address_space_normalization.py
+@@ -0,0 +1,45 @@
++# SPDX-License-Identifier: Apache-2.0
++
++import pytest
++
++from flydsl._mlir import ir
++from flydsl._mlir.dialects.fly import AddressSpace
++from flydsl.compiler.backends.rocm import RocmBackend
++from flydsl.expr.typing import address_space_from_attr
++
++
++@pytest.mark.parametrize("space,llvm_space", [
++    (AddressSpace.Generic, 0),
++    (AddressSpace.Global, 1),
++    (AddressSpace.Shared, 3),
++    (AddressSpace.Register, 5),
++])
++def test_core_address_space_spellings(space, llvm_space):
++    with ir.Context():
++        attribute = ir.Attribute.parse(f"#fly.address_space<{space}>")
++        for value in (space, int(space), str(space), f"#fly<address_space {space}>", attribute):
++            normalized = address_space_from_attr(value)
++            assert normalized == space
++            assert RocmBackend.llvm_address_space(normalized) == llvm_space
++
++
++def test_target_specific_attribute_is_preserved():
++    with ir.Context():
++        attribute = ir.Attribute.parse('"target-specific-address-space"')
++        assert address_space_from_attr(attribute) is attribute
++
++
++def test_unknown_core_integer_is_rejected():
++    with pytest.raises(ValueError, match="unknown Fly address space integer"):
++        address_space_from_attr(99)
++
++
++@pytest.mark.parametrize("warp_size", [32, 64])
++def test_rocdl_wave_size_option_parses(warp_size):
++    from flydsl._mlir.passmanager import PassManager
++    from flydsl.compiler.backends.rocm import _rocdl_wave_options
++
++    options = _rocdl_wave_options(warp_size)
++    with ir.Context():
++        PassManager.parse(f"builtin.module(rocdl-attach-target{{{RocmBackend._format_pass_opts(options)}}})")
++    assert options in ({"wavesize": warp_size}, {"wave64": "true" if warp_size == 64 else "false"})
