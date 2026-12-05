@@ -202,6 +202,36 @@ class SdkVerificationTest(unittest.TestCase):
         build_sdk.assert_not_called()
         app_manager.get_rock_app_builder.assert_not_called()
 
+    def test_targets_are_selected_before_installed_sdk_inspection(self):
+        target_env = rcb_const.RCB__ENV_VAR__AMDGPU_TARGETS
+        sdk_home = "/opt/rcb/test-sdk"
+        configured_targets = "gfx90a:xnack+;gfx950"
+        for override in (None, "gfx1201"):
+            with self.subTest(override=override):
+                config_reader = mock.Mock()
+                config_reader.get_configured_and_existing_rocm_sdk_home.return_value = sdk_home
+                config_reader.get_rocm_sdk_build_config.return_value = "therock_dev"
+                config_reader.get_configured_gpu_list_str.return_value = configured_targets
+                expected = override or configured_targets
+                environment = {target_env: override} if override else {}
+                observed = []
+
+                def inspect_sdk(*unused_arguments):
+                    observed.append(os.environ.get(target_env))
+                    return [f"ROCM_HOME={sdk_home}"]
+
+                with (
+                    mock.patch.dict(os.environ, environment, clear=True),
+                    mock.patch.object(rockbuilder, "get_rocm_sdk_env_variables", side_effect=inspect_sdk),
+                    mock.patch.object(rockbuilder, "set_rocm_home_to_env_variables"),
+                ):
+                    rockbuilder.verify_rocm_sdk_install(config_reader, mock.Mock(), Path("/workspace"))
+                    self.assertEqual(os.environ[target_env], expected)
+
+                self.assertEqual(observed, [expected])
+                if override:
+                    config_reader.get_configured_gpu_list_str.assert_not_called()
+
     def test_disabled_sdk_check_allows_missing_config_reader(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
