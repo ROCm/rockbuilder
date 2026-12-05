@@ -251,3 +251,15 @@ both backends and the matching HIP architecture flags as in the saved build scri
   No general application FPS gain claimed. Reproductions/results: res_10.
   Number0011 remains reserved for the separate asynchronous experiment and is
   intentionally absent from users/lamikr/torchcodec_amdgpu. No worker added here.
+
+0013-preserve-hevc-visible-dimensions.patch
+  Support even HEVC visible sizes, including1920x1080, through explicit64x16
+  GPU edge padding and FFmpeg hevc_metadata conformance windows in both extradata
+  and packets. Visible pixels are not stretched. NV12/P010 tensor encoding and
+  direct transcoding use the same visible/coded distinction. Nonaligned direct
+  forwarding adds a GPU plane copy; there is no host pixel transfer or RGB pass.
+  Aligned HEVC/H264 paths remain unchanged; AV1 still requires64x16 alignment.
+  The upstream Mesa HEVC cropping fix is included in Mesa26.2.0; AV1 is separate.
+  Tests and benchmarks use the installed Mesa25.2.8/FFmpeg6.1.1 stack. Preserve
+  exact reproduction, baseline/current wheels, inputs and outputs in res_11.
+  Patch0011 remains experimental and excluded. No nightly runtime validation.

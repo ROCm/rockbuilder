@@ -1,0 +1,703 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Sat, 05 Dec 2026 00:05:24 +0000
+Subject: [PATCH] Preserve HEVC visible dimensions
+
+HEVC files could decode larger than requested.
+
+Reason:
+- The tested Mesa25.2.8 driver overwrites HEVC SPS
+  dimensions with 64x16-aligned coded dimensions
+  without adding a conformance window when the original
+  SPS has none. Container dimensions alone do not fix
+  decoded frames. Standalone FFmpeg reproduces the
+  error.
+- Mesa upstream commit
+  7e040483ec8129afa80777bc97072b90ab6ad712 fixes HEVC
+  cropping and is listed in Mesa26.2.0. Avoid requiring
+  a system driver replacement for this TorchCodec path.
+
+Fix:
+- Keep visible dimensions separate from coded HEVC
+  dimensions. Round coded surfaces to64x16 and
+  replicate the last valid row/column on the current
+  HIP stream. Preserve NV12/P010 integer samples and
+  byte pitches, with bounded imported allocations.
+- Apply FFmpeg hevc_metadata to codec extradata and
+  every packet. Set the HEVC conformance window to
+  discard only the padded right/bottom area. No visible
+  resize or custom bitstream parser. Fail before header
+  writing if the filter is missing.
+- Validate tensor shape against visible dimensions.
+  Geometry and legacy resizing target the visible area
+  before padding. Nonaligned forwarding copies Y/UV
+  directly into the encoder pool; no host pixel staging
+  or RGB round trip. Retain existing synchronization
+  and surface ownership. Aligned HEVC/H264 retain
+  existing paths.
+- Keep the AV1 alignment guard. Render dimensions are
+  not general cropping. Isolated newer Mesa still
+  decoded requested1920x1080 AV1 as1920x1082 on W7900.
+  Do not call this an AV1 fix or silently change
+  visible geometry. No asynchronous0011 code.
+
+Testing:
+- Compile FFmpeg4-9 variants for gfx1100/gfx90a;
+  runtime FFmpeg6.1.1, torch2.17.0a0+git3cc889f.
+  Stable-driver unique coverage:557 W7900 and553 MI210
+  cases, four unsupported AV1 skips, plus59 CPU cases.
+  Full logs and the separately added FD/raw-output
+  cases are preserved.
+- Validate 39 new dimension cases per GPU: even partial
+  coding units,1080p,1918x1078, NV12/P010,
+  MP4/Matroska/raw AnnexB, fractional timing,
+  forward/resize/crop/rotate, HDR side data, stream
+  copies, repeat transcoding, non-default streams and
+  FD cleanup.
+- Validate64 native integer padding cases across both
+  GPUs, independent pitches, in-place/out-of-place
+  copies, exact samples and allocation canaries.
+- Save40 paired benchmark runs including10 warmups:300
+  frames/run, three measured repeats/config/GPU.
+  Correct1080p HEVC medians:515.07 W7900 and160.84
+  MI210 FPS. Aligned720/1088 controls stay within1.1
+  percent;300 packet hashes match the baseline in each
+  of four aligned controls. No general throughput
+  improvement claimed.
+- Check all300 decoded frame sizes in one1080p
+  benchmark output per GPU. Verify incremental and
+  complete stable patch-series application to31c3b0b
+  and nightly5d9dc35. No nightly runtime claim.
+  Preserve failures and probes in res_11.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ src/torchcodec/_core/Encoder.cpp                 |  51 +++++--
+ src/torchcodec/_core/Encoder.h                   |   1 +
+ src/torchcodec/_core/GpuResize.h                 |   6 +
+ src/torchcodec/_core/GpuResize.hip               |  31 +++++
+ src/torchcodec/_core/VaapiHipDeviceInterface.cpp |  78 ++++++++---
+ src/torchcodec/encoders/_transcode.py            |   5 +-
+ test/test_vaapi_hip_dimensions.py                | 167 +++++++++++++++++++++++
+ test/test_vaapi_hip_encoding.py                  |   8 +-
+ test/test_vaapi_hip_transcode.py                 |   2 +-
+ tools/vaapi/README.md                            |  42 ++++--
+ 10 files changed, 348 insertions(+), 43 deletions(-)
+
+diff --git a/src/torchcodec/_core/Encoder.cpp b/src/torchcodec/_core/Encoder.cpp
+index babddd1cadfef39ff1fd6314d0834f16abffd39f..51d179f7e698f6694bbd53d11404342c16fe4336 100644
+--- a/src/torchcodec/_core/Encoder.cpp
++++ b/src/torchcodec/_core/Encoder.cpp
+@@ -137,7 +137,7 @@ void close_avio_context(
+ torch::stable::Tensor validate_frames(
+     const torch::stable::Tensor& frames,
+     const AVCodecContext* av_codec_context = nullptr,
+-    DeviceInterface* device_interface = nullptr) {
++    DeviceInterface* device_interface = nullptr, int visible_height = 0, int visible_width = 0) {
+   bool p010 = av_codec_context && av_codec_context->pix_fmt == AV_PIX_FMT_VAAPI &&
+       av_codec_context->sw_pix_fmt == AV_PIX_FMT_P010LE;
+   STD_TORCH_CHECK(
+@@ -168,12 +168,12 @@ torch::stable::Tensor validate_frames(
+   }
+   if (av_codec_context) {
+     STD_TORCH_CHECK(
+-        static_cast<int>(frames.sizes()[2]) == av_codec_context->height &&
+-            static_cast<int>(frames.sizes()[3]) == av_codec_context->width,
++        static_cast<int>(frames.sizes()[2]) == visible_height &&
++            static_cast<int>(frames.sizes()[3]) == visible_width,
+         "All frames must have the same dimensions. Expected height=",
+-        av_codec_context->height,
++        visible_height,
+         " width=",
+-        av_codec_context->width,
++        visible_width,
+         ", got height=",
+         frames.sizes()[2],
+         " width=",
+@@ -545,8 +545,34 @@ void MultiStreamEncoder::initialize_video_stream(VideoStream& video_stream) {
+   video_stream.av_stream->r_frame_rate =
+       video_stream.av_codec_context->framerate;
+ 
+-  status = avcodec_parameters_from_context(
+-      video_stream.av_stream->codecpar, video_stream.av_codec_context.get());
++  bool padded_hevc = out_pixel_format == AV_PIX_FMT_VAAPI && av_codec->id == AV_CODEC_ID_HEVC &&
++      (av_codec_context->width != out_width || av_codec_context->height != out_height);
++  if (padded_hevc) {
++    const AVBitStreamFilter* filter = av_bsf_get_by_name("hevc_metadata");
++    STD_TORCH_CHECK(filter, "Padded HEVC encoding requires FFmpeg hevc_metadata bitstream filter");
++    AVBSFContext* raw_filter = nullptr;
++    status = av_bsf_alloc(filter, &raw_filter);
++    STD_TORCH_CHECK(status >= 0 && raw_filter, "Cannot allocate HEVC conformance-window filter");
++    video_stream.hevc_crop_filter.reset(raw_filter);
++    status = avcodec_parameters_from_context(raw_filter->par_in, av_codec_context);
++    STD_TORCH_CHECK(status >= 0, "Cannot configure HEVC conformance-window filter");
++    raw_filter->time_base_in = av_codec_context->time_base;
++    for (const auto& option : std::map<std::string, int>{
++             {"crop_left", 0}, {"crop_top", 0}, {"crop_right", av_codec_context->width - out_width},
++             {"crop_bottom", av_codec_context->height - out_height}}) {
++      status = av_opt_set_int(raw_filter->priv_data, option.first.c_str(), option.second, 0);
++      STD_TORCH_CHECK(status >= 0, "Cannot set HEVC conformance window: ", option.first);
++    }
++    status = av_bsf_init(raw_filter);
++    STD_TORCH_CHECK(status >= 0, "Cannot initialize HEVC conformance-window filter: ",
++                    get_ffmpeg_error_string_from_error_code(status));
++    status = avcodec_parameters_copy(video_stream.av_stream->codecpar, raw_filter->par_out);
++    video_stream.av_stream->codecpar->width = out_width;
++    video_stream.av_stream->codecpar->height = out_height;
++  } else {
++    status = avcodec_parameters_from_context(
++        video_stream.av_stream->codecpar, video_stream.av_codec_context.get());
++  }
+   STD_TORCH_CHECK(
+       status == AVSUCCESS,
+       "avcodec_parameters_from_context failed: ",
+@@ -829,7 +855,7 @@ void MultiStreamEncoder::add_frames(
+   auto validated_frames = validate_frames(
+       frames,
+       video_stream.av_codec_context.get(),
+-      video_stream.device_interface.get());
++      video_stream.device_interface.get(), video_stream.in_height, video_stream.in_width);
+ 
+   AutoAVPacket auto_av_packet;
+   // TODO MultiStreamEncoder: Consider using accessor for potential performance
+@@ -921,6 +947,15 @@ void MultiStreamEncoder::encode_video_frame(
+         "Error receiving packet: ",
+         get_ffmpeg_error_string_from_error_code(status));
+ 
++    if (video_stream.hevc_crop_filter) {
++      // hevc_metadata has no frame buffering: exactly one packet comes back.
++      status = av_bsf_send_packet(video_stream.hevc_crop_filter.get(), packet.get());
++      STD_TORCH_CHECK(status >= 0, "Cannot submit HEVC packet for conformance-window update");
++      status = av_bsf_receive_packet(video_stream.hevc_crop_filter.get(), packet.get());
++      STD_TORCH_CHECK(status >= 0, "Cannot update HEVC packet conformance window: ",
++                      get_ffmpeg_error_string_from_error_code(status));
++    }
++
+     if (video_stream.source_time_base) {
+       auto duration = video_stream.pending_durations.find(packet->pts);
+       STD_TORCH_CHECK(duration != video_stream.pending_durations.end(),
+diff --git a/src/torchcodec/_core/Encoder.h b/src/torchcodec/_core/Encoder.h
+index 7c9b829de66371822e9912256a503b81ecab3abe..af3b061191c8a1f0fc03ed785bb1ab15d4c8320f 100644
+--- a/src/torchcodec/_core/Encoder.h
++++ b/src/torchcodec/_core/Encoder.h
+@@ -94,6 +94,7 @@ class FORCE_PUBLIC_VISIBILITY MultiStreamEncoder {
+     double in_frame_rate = 0;
+     VideoStreamOptions options;
+     UniqueAVCodecContext av_codec_context;
++    UniqueAVBSFContext hevc_crop_filter;
+     AVStream* av_stream = nullptr;
+     int num_encoded_frames = 0;
+     UniqueAVFrame transcode_metadata;
+diff --git a/src/torchcodec/_core/GpuResize.h b/src/torchcodec/_core/GpuResize.h
+index 5f2236d6afa7a4db86fccc7c11ad64ad144c0672..7c94c2729ffc3b3fb7dbeb0240d1480e837c874a 100644
+--- a/src/torchcodec/_core/GpuResize.h
++++ b/src/torchcodec/_core/GpuResize.h
+@@ -6,6 +6,12 @@
+ #include <cstdint>
+ 
+ namespace facebook::torchcodec {
++// Copy integer samples and replicate the final row/column into encoder padding.
++// Exact in-place padding is supported: valid source samples are never modified.
++void launch_pad_plane(const uint8_t* input, uint8_t* output, int sample_bytes,
++    int source_width, int source_height, int output_width, int output_height,
++    int channels, int64_t input_pitch, int64_t output_pitch, hipStream_t stream);
++
+ // Half-pixel, separable bilinear interpolation with antialiasing on reduction.
+ // Pixel-interleaved planes support RGB (3), UV (2), and luma (1) without any
+ // colour conversion. Scratch needs source_height * output_width * channels floats.
+diff --git a/src/torchcodec/_core/GpuResize.hip b/src/torchcodec/_core/GpuResize.hip
+index 6bfbd4c551dd3f1c737d54baa22c44e2d1313324..db8de7ddf42cb4b60742ad78fc3f9bbbfdc87688 100644
+--- a/src/torchcodec/_core/GpuResize.hip
++++ b/src/torchcodec/_core/GpuResize.hip
+@@ -236,4 +236,35 @@ void launch_geometry_plane(
+         output_width, output_height, channels, input_pitch, output_pitch, geometry, border_value);
+   }
+ }
++namespace {
++template <typename T>
++__global__ void pad_plane_kernel(const uint8_t* input, uint8_t* output,
++    int source_width, int source_height, int output_width, int output_height,
++    int channels, int64_t input_pitch, int64_t output_pitch) {
++  int x = blockIdx.x * blockDim.x + threadIdx.x;
++  int y = blockIdx.y * blockDim.y + threadIdx.y;
++  if (x < output_width * channels && y < output_height &&
++      (input != output || x >= source_width * channels || y >= source_height)) {
++    int sx = min(x / channels, source_width - 1) * channels + x % channels;
++    int sy = min(y, source_height - 1);
++    auto* row = reinterpret_cast<T*>(output + int64_t(y) * output_pitch);
++    row[x] = reinterpret_cast<const T*>(input + int64_t(sy) * input_pitch)[sx];
++  }
++}
++} // namespace
++
++void launch_pad_plane(const uint8_t* input, uint8_t* output, int sample_bytes,
++    int source_width, int source_height, int output_width, int output_height,
++    int channels, int64_t input_pitch, int64_t output_pitch, hipStream_t stream) {
++  dim3 block(32, 8);
++  dim3 grid((int64_t(output_width) * channels + block.x - 1) / block.x,
++      (output_height + block.y - 1) / block.y);
++  if (sample_bytes == 2) {
++    pad_plane_kernel<uint16_t><<<grid, block, 0, stream>>>(input, output, source_width, source_height,
++        output_width, output_height, channels, input_pitch, output_pitch);
++  } else {
++    pad_plane_kernel<uint8_t><<<grid, block, 0, stream>>>(input, output, source_width, source_height,
++        output_width, output_height, channels, input_pitch, output_pitch);
++  }
++}
+ } // namespace facebook::torchcodec
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+index 33a3418ab6602ef96e5c68cb4254caeae99213de..35f6b646521a6bd7772ef4c201334082bc08a353 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+@@ -274,6 +274,7 @@ static bool g_vaapi_hip = register_device_interface(
+ 
+ struct VaapiHipDeviceInterface::Impl {
+   int device_index = 0;
++  int visible_width = 0, visible_height = 0;
+   SurfaceCache surfaces;
+   CachedColorMatrix matrix;
+   ChromaFilters chroma;
+@@ -494,13 +495,21 @@ void VaapiHipDeviceInterface::setup_hardware_frame_context_for_encoding(AVCodecC
+   STD_TORCH_CHECK(context->width > 0 && context->width <= INT_MAX / 3 && context->height > 0 &&
+                   context->width % 2 == 0 && context->height % 2 == 0,
+                   "vaapi_hip encoding requires positive even width and height");
+-  // The tested Mesa/FFmpeg HEVC and AV1 paths expose rounded pool dimensions
+-  // as decoded dimensions without the needed display crop. Reject partial
+-  // surface blocks instead of silently returning a differently-sized video.
+-  bool aligned_codec = context->codec_id == AV_CODEC_ID_HEVC || context->codec_id == AV_CODEC_ID_AV1;
+-  STD_TORCH_CHECK(!aligned_codec || (context->width % 64 == 0 && context->height % 16 == 0),
+-                  "vaapi_hip HEVC/AV1 encoding currently requires width multiples of 64 and height multiples of 16; "
++  // AV1 has no HEVC-style conformance window. Do not disguise padded coded
++  // dimensions using render-size metadata (which describes scaling, not cropping).
++  STD_TORCH_CHECK(context->codec_id != AV_CODEC_ID_AV1 ||
++                  (context->width % 64 == 0 && context->height % 16 == 0),
++                  "vaapi_hip AV1 encoding currently requires width multiples of 64 and height multiples of 16; "
+                   "the tested VAAPI stack otherwise emits incorrect decoded dimensions");
++  impl_->visible_width = context->width;
++  impl_->visible_height = context->height;
++  if (context->codec_id == AV_CODEC_ID_HEVC) {
++    STD_TORCH_CHECK(context->height <= INT_MAX - 15, "HEVC padded height exceeds supported range");
++    // Use explicit coded dimensions on old and new drivers. Encoder.cpp applies
++    // hevc_metadata to both extradata and packets to expose only the visible area.
++    context->width = (context->width + 63) / 64 * 64;
++    context->height = (context->height + 15) / 16 * 16;
++  }
+   StableDeviceGuard guard(impl_->device_index);
+   UniqueAVBufferRef frames(av_hwframe_ctx_alloc(context->hw_device_ctx));
+   STD_TORCH_CHECK(frames, "Cannot allocate VAAPI encoder frame context");
+@@ -542,7 +551,7 @@ UniqueAVFrame VaapiHipDeviceInterface::convert_tensor_to_av_frame_for_encoding(
+     const torch::stable::Tensor& tensor, int frame_index, AVCodecContext* context) {
+   bool p010 = impl_->encoder_sw_format == AV_PIX_FMT_P010LE;
+   STD_TORCH_CHECK(context && context->hw_frames_ctx && tensor.dim() == 3 && tensor.sizes()[0] == 3 &&
+-                  tensor.sizes()[1] == context->height && tensor.sizes()[2] == context->width &&
++                  tensor.sizes()[1] == impl_->visible_height && tensor.sizes()[2] == impl_->visible_width &&
+                   tensor.scalar_type() == (p010 ? kStableFloat32 : kStableUInt8) &&
+                   tensor.device().type() == kStableCUDA &&
+                   tensor.device().index() == impl_->device_index,
+@@ -585,13 +594,23 @@ UniqueAVFrame VaapiHipDeviceInterface::convert_tensor_to_av_frame_for_encoding(
+     auto* flag = static_cast<int*>(invalid->mutable_data_ptr());
+     check_hip(hipMemsetAsync(flag, 0, sizeof(int), stream));
+     launch_float_rgb_to_p010_kernel(static_cast<const float*>(hwc.const_data_ptr()), mapped.data[0], mapped.data[1],
+-        frame->width, frame->height, frame->width * 3, mapped.pitches[0], mapped.pitches[1], matrix, flag, stream);
++        impl_->visible_width, impl_->visible_height, impl_->visible_width * 3,
++        mapped.pitches[0], mapped.pitches[1], matrix, flag, stream);
+     check_hip(hipMemcpyAsync(&invalid_host, flag, sizeof(int), hipMemcpyDeviceToHost, stream));
+   } else {
+     launch_rgb_to_nv12_kernel(static_cast<const uint8_t*>(hwc.const_data_ptr()), mapped.data[0], mapped.data[1],
+-        frame->width, frame->height, frame->width * 3, mapped.pitches[0], mapped.pitches[1], matrix, stream);
++        impl_->visible_width, impl_->visible_height, impl_->visible_width * 3,
++        mapped.pitches[0], mapped.pitches[1], matrix, stream);
+   }
+   check_hip(hipGetLastError());
++  if (impl_->visible_width != context->width || impl_->visible_height != context->height) {
++    int bytes = p010 ? 2 : 1;
++    launch_pad_plane(mapped.data[0], mapped.data[0], bytes, impl_->visible_width, impl_->visible_height,
++        context->width, context->height, 1, mapped.pitches[0], mapped.pitches[0], stream);
++    launch_pad_plane(mapped.data[1], mapped.data[1], bytes, impl_->visible_width / 2, impl_->visible_height / 2,
++        context->width / 2, context->height / 2, 2, mapped.pitches[1], mapped.pitches[1], stream);
++    check_hip(hipGetLastError());
++  }
+   // FFmpeg/VAAPI cannot observe PyTorch stream events. Complete writes before
+   // submitting the surface, retaining HWC input and the pool throughout.
+   check_hip(hipStreamSynchronize(stream));
+@@ -666,7 +685,20 @@ UniqueAVFrame VaapiHipDeviceInterface::prepare_hardware_frame_for_encoding(
+     STD_TORCH_CHECK(error >= 0, "Cannot retain transcode frame properties");
+     auto source = map_semiplanar_surface(frame, impl_->surfaces, false);
+     auto destination = map_semiplanar_surface(*ret, impl_->surfaces, true);
+-    if (!impl_->geometry.empty()) {
++    bool copied_with_padding = impl_->geometry.empty() &&
++        frame.width == impl_->visible_width && frame.height == impl_->visible_height;
++    if (copied_with_padding) {
++      void* native_stream = nullptr;
++      TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
++      auto stream = static_cast<hipStream_t>(native_stream);
++      int bytes = source_pool->sw_format == AV_PIX_FMT_P010LE ? 2 : 1;
++      launch_pad_plane(source.data[0], destination.data[0], bytes, frame.width, frame.height,
++          context->width, context->height, 1, source.pitches[0], destination.pitches[0], stream);
++      launch_pad_plane(source.data[1], destination.data[1], bytes, frame.width / 2, frame.height / 2,
++          context->width / 2, context->height / 2, 2, source.pitches[1], destination.pitches[1], stream);
++      check_hip(hipGetLastError());
++      check_hip(hipStreamSynchronize(stream));
++    } else if (!impl_->geometry.empty()) {
+       void* native_stream = nullptr;
+       TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
+       auto stream = static_cast<hipStream_t>(native_stream);
+@@ -752,12 +784,12 @@ UniqueAVFrame VaapiHipDeviceInterface::prepare_hardware_frame_for_encoding(
+         data = target; pitches = target_pitches;
+         current_width = dims.width; current_height = dims.height;
+       }
+-      STD_TORCH_CHECK(current_width == context->width && current_height == context->height,
++      STD_TORCH_CHECK(current_width == impl_->visible_width && current_height == impl_->visible_height,
+                       "Transcode geometry output dimensions disagree with encoder");
+       check_hip(hipStreamSynchronize(stream));
+     } else {
+       auto scratch = torch::stable::empty(
+-          {frame.height, context->width}, kStableFloat32, std::nullopt, device_);
++          {frame.height, impl_->visible_width}, kStableFloat32, std::nullopt, device_);
+       auto* temporary = static_cast<float*>(scratch.mutable_data_ptr());
+       void* native_stream = nullptr;
+       TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
+@@ -765,26 +797,40 @@ UniqueAVFrame VaapiHipDeviceInterface::prepare_hardware_frame_for_encoding(
+       if (source_pool->sw_format == AV_PIX_FMT_P010LE) {
+         launch_resize_uint16(reinterpret_cast<const uint16_t*>(source.data[0]),
+             reinterpret_cast<uint16_t*>(destination.data[0]), temporary,
+-            frame.width, frame.height, context->width, context->height, 1,
++            frame.width, frame.height, impl_->visible_width, impl_->visible_height, 1,
+             source.pitches[0], destination.pitches[0], stream, 6);
+         check_hip(hipGetLastError());
+         launch_resize_uint16(reinterpret_cast<const uint16_t*>(source.data[1]),
+             reinterpret_cast<uint16_t*>(destination.data[1]), temporary,
+-            (frame.width + 1) / 2, (frame.height + 1) / 2, context->width / 2, context->height / 2, 2,
++            (frame.width + 1) / 2, (frame.height + 1) / 2, impl_->visible_width / 2, impl_->visible_height / 2, 2,
+             source.pitches[1], destination.pitches[1], stream, 6);
+         check_hip(hipGetLastError());
+       } else {
+         launch_resize_uint8(source.data[0], destination.data[0], temporary,
+-            frame.width, frame.height, context->width, context->height, 1,
++            frame.width, frame.height, impl_->visible_width, impl_->visible_height, 1,
+             source.pitches[0], destination.pitches[0], stream);
+         check_hip(hipGetLastError());
+         launch_resize_uint8(source.data[1], destination.data[1], temporary,
+-            (frame.width + 1) / 2, (frame.height + 1) / 2, context->width / 2, context->height / 2, 2,
++            (frame.width + 1) / 2, (frame.height + 1) / 2, impl_->visible_width / 2, impl_->visible_height / 2, 2,
+             source.pitches[1], destination.pitches[1], stream);
+         check_hip(hipGetLastError());
+       }
+       check_hip(hipStreamSynchronize(stream));
+     }
++    if (!copied_with_padding &&
++        (impl_->visible_width != context->width || impl_->visible_height != context->height)) {
++      void* native_stream = nullptr;
++      TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(impl_->device_index, &native_stream));
++      auto stream = static_cast<hipStream_t>(native_stream);
++      int bytes = source_pool->sw_format == AV_PIX_FMT_P010LE ? 2 : 1;
++      launch_pad_plane(destination.data[0], destination.data[0], bytes, impl_->visible_width, impl_->visible_height,
++          context->width, context->height, 1, destination.pitches[0], destination.pitches[0], stream);
++      launch_pad_plane(destination.data[1], destination.data[1], bytes,
++          impl_->visible_width / 2, impl_->visible_height / 2, context->width / 2, context->height / 2, 2,
++          destination.pitches[1], destination.pitches[1], stream);
++      check_hip(hipGetLastError());
++      check_hip(hipStreamSynchronize(stream));
++    }
+     // Both GPU paths complete before VAAPI can recycle or consume the surfaces.
+   }
+   ret->sample_aspect_ratio = context->sample_aspect_ratio;
+diff --git a/src/torchcodec/encoders/_transcode.py b/src/torchcodec/encoders/_transcode.py
+index 4ca23b9fa9ba0e0dde96f203747aff03ec28a8cc..4bbd2c549e9853b67138a45dc6d80cbfe106fec4 100644
+--- a/src/torchcodec/encoders/_transcode.py
++++ b/src/torchcodec/encoders/_transcode.py
+@@ -70,8 +70,9 @@ def transcode_video(source, destination, *, device="cuda:0", codec="h264_vaapi",
+     Output files must not exist. Failure removes only this call's new output.
+ 
+     Requires ENABLE_VAAPI_HIP=ON and TORCHCODEC_VAAPI_DEVICE matching the requested
+-    ROCm device. NV12/P010 input and even output sizes only; HEVC/AV1 have
+-    additional documented alignment restrictions on the tested VAAPI stack.
++    ROCm device. NV12/P010 input and even output sizes only. HEVC uses GPU edge
++    padding and a bitstream conformance window to retain the requested visible
++    size; AV1 retains the documented alignment restrictions on this VAAPI stack.
+     P010 needs a 10-bit-capable encoder. PQ/HLG HDR preservation requires P010,
+     BT2020 nonconstant-luminance and HEVC; supported static HDR metadata is kept.
+     This does not tone-map, linearize or convert colour primaries. Dynamic HDR,
+diff --git a/test/test_vaapi_hip_dimensions.py b/test/test_vaapi_hip_dimensions.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c53cbb15b83cfd04d27bd6462417bb7c7c5f54d
+--- /dev/null
++++ b/test/test_vaapi_hip_dimensions.py
+@@ -0,0 +1,167 @@
++# Copyright (c) Meta Platforms, Inc. and affiliates.
++# All rights reserved.
++# Licensed under the BSD-style license in the root LICENSE file.
++"""HEVC coded padding must crop, never stretch or change visible dimensions."""
++import json
++import os
++import subprocess
++
++import pytest
++import torch
++from torchcodec.decoders import VideoDecoder, set_cuda_backend
++from torchcodec.encoders import VideoEncoder, transcode_video
++from torchcodec.transforms import Crop, Resize, Rotate
++
++from .test_vaapi_hip_encoding import assert_roundtrip, frames
++from .test_vaapi_hip_transcode import cpu_yuv_reference
++from .test_vaapi_hip_formats import hdr_clips, test_ten_bit_transcode_and_hdr_preservation as _check_hdr
++from .test_vaapi_hip_streams import clips as stream_clips, compare_copied, probe as stream_probe
++from .test_vaapi_hip_p010_encoding import frames as float_frames, raw_planes, reference_yuv
++
++pytestmark = pytest.mark.skipif(not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test")
++DEVICE = os.environ.get("TORCHCODEC_HIP_TEST_DEVICE", "cuda:0")
++
++
++def assert_dimensions(path, width, height, count):
++    command = ["ffprobe", "-v", "error", "-show_streams", "-show_frames", "-of", "json", str(path)]
++    data = json.loads(subprocess.run(command, check=True, capture_output=True).stdout)
++    video = next(s for s in data["streams"] if s["codec_type"] == "video")
++    assert (video["width"], video["height"]) == (width, height)
++    decoded = [f for f in data["frames"] if f["media_type"] == "video"]
++    assert len(decoded) == count
++    assert {(f["width"], f["height"]) for f in decoded} == {(width, height)}
++
++
++@pytest.mark.parametrize("width,height", [(130, 128), (160, 192), (192, 162), (194, 194), (318, 190),
++                                        (1920, 1080), (1918, 1078)])
++@pytest.mark.parametrize("container", ["mkv", "mp4"])
++def test_tensor_visible_dimensions(tmp_path, width, height, container):
++    source = frames(5, height, width)
++    path = tmp_path / f"visible.{container}"
++    VideoEncoder(source, frame_rate=30000/1001).to_file(path, codec="hevc_vaapi", extra_options={"qp": "18"})
++    assert_dimensions(path, width, height, 5)
++    assert_roundtrip(path, source, 30000/1001)
++    with set_cuda_backend("vaapi_hip"):
++        gpu = VideoDecoder(path, device=DEVICE, num_ffmpeg_threads=1)
++    assert gpu[0].shape == source[0].shape
++    assert (gpu[0].float() - source[0].float()).abs().mean() < 5
++
++
++@pytest.mark.parametrize("width,height", [(318, 190), (1920, 1080)])
++def test_p010_visible_dimensions(tmp_path, width, height):
++    source = float_frames(4, height, width, colour=True)
++    path = tmp_path / "p010.mkv"
++    VideoEncoder(source, frame_rate=24).to_file(path, codec="hevc_vaapi", pixel_format="p010le",
++                                             extra_options={"qp": "18"})
++    assert_dimensions(path, width, height, 4)
++    actual = raw_planes(path, height, width)
++    expected = reference_yuv(source, "bt709", False)
++    for a, e in zip(actual, expected):
++        assert (a - e).abs().mean() < 7
++    assert json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)],
++                                    check=True, capture_output=True).stdout)["streams"][0]["pix_fmt"] == "yuv420p10le"
++
++
++@pytest.mark.parametrize("mode", ["forward", "resize", "geometry"])
++@pytest.mark.parametrize("target", [(318, 190), (1920, 1080)])
++@pytest.mark.parametrize("p010", [False, True])
++def test_transcode_visible_dimensions(tmp_path, mode, p010, target):
++    tw, th = target
++    width, height = (target if mode == "forward" else (384, 256))
++    source = tmp_path / "input.mkv"
++    pixel = "yuv420p10le" if p010 else "yuv420p"
++    subprocess.run(["ffmpeg", "-v", "error", "-n", "-f", "lavfi", "-i",
++                    f"testsrc2=size={width}x{height}:rate=24,format={pixel}", "-frames:v", "8",
++                    "-c:v", "libvpx-vp9", "-threads", "2", "-crf", "18", "-b:v", "0",
++                    "-colorspace", "bt709", "-color_range", "tv", str(source)],
++                   check=True, capture_output=True)
++    destination = tmp_path / "output.mkv"
++    options = {}
++    if mode == "resize":
++        options["size"] = (th, tw)
++    elif mode == "geometry":
++        options["transforms"] = [Crop((250, 378), top=3, left=3), Rotate(90), Resize((th, tw))]
++    result = transcode_video(source, destination, device=DEVICE, codec="hevc_vaapi", **options)
++    assert (result.width, result.height, result.num_frames) == (tw, th, 8)
++    assert_dimensions(destination, tw, th, 8)
++    with set_cuda_backend("vaapi_hip"):
++        assert VideoDecoder(destination, device=DEVICE)[0].shape == (3, th, tw)
++    # A second transcode catches invalid decoder crop/lifetime assumptions.
++    second = tmp_path / "second.mkv"
++    transcode_video(destination, second, device=DEVICE, codec="hevc_vaapi")
++    assert_dimensions(second, tw, th, 8)
++    if mode == "forward":
++        cpu_source = VideoDecoder(source).get_frames_at([0, 3, 7])
++        cpu_output = VideoDecoder(destination).get_frames_at([0, 3, 7])
++        torch.testing.assert_close(cpu_source.pts_seconds, cpu_output.pts_seconds, atol=0.0011, rtol=0)
++        mse = (cpu_source.data.float() - cpu_output.data.float()).square().mean()
++        assert 10 * torch.log10(255**2 / mse) > 32
++
++    if mode == "resize":
++        expected = cpu_yuv_reference(source, (th, tw), 8)
++        actual = VideoDecoder(destination).get_frames_at(list(range(8))).data
++        mse = (actual.float() - expected.float()).square().mean()
++        assert 10 * torch.log10(255**2 / mse) > 30
++
++
++@pytest.mark.parametrize("transfer", ["bt709", "smpte2084", "arib-std-b67"])
++@pytest.mark.parametrize("size", [(190, 318), (1080, 1920)])
++def test_non_aligned_hdr_metadata(hdr_clips, tmp_path, transfer, size):
++    _check_hdr(hdr_clips, tmp_path, transfer, size)
++    assert_dimensions(tmp_path / "preserved.mkv", size[1], size[0], 12)
++
++
++def test_non_aligned_stream_copy(stream_clips, tmp_path):
++    source = stream_clips["normal"]
++    output = tmp_path / "streams.mkv"
++    transcode_video(source, output, device=DEVICE, codec="hevc_vaapi", size=(190, 318),
++                    audio="copy", subtitles="copy", attachment_streams=[4], metadata="copy")
++    before, after = stream_probe(source), stream_probe(output)
++    compare_copied(before, after, [(1, 1), (2, 2), (3, 3)])
++    assert after["streams"][4]["extradata_hash"] == before["streams"][4]["extradata_hash"]
++    assert after["chapters"][0]["tags"]["title"] == "Chapter One"
++    assert_dimensions(output, 318, 190, 20)
++
++
++def test_formerly_rejected_hevc_transcode(tmp_path):
++    source = tmp_path / "source.mkv"
++    VideoEncoder(frames(4, 128, 192), frame_rate=24).to_file(source, codec="h264_vaapi")
++    output = tmp_path / "formerly-invalid.mkv"
++    transcode_video(source, output, device=DEVICE, codec="hevc_vaapi", size=(128, 130))
++    assert_dimensions(output, 130, 128, 4)
++
++
++def test_non_default_stream_padding_and_lifetime(tmp_path):
++    previous = torch.cuda.current_device()
++    stream = torch.cuda.Stream(device=DEVICE)
++    with torch.cuda.stream(stream):
++        source = frames(17, 190, 318)
++        output = tmp_path / "stream.mkv"
++        VideoEncoder(source, frame_rate=24).to_file(output, codec="hevc_vaapi", extra_options={"qp": "18"})
++    torch.cuda.synchronize(DEVICE)
++    assert_roundtrip(output, source)
++    assert torch.cuda.current_device() == previous
++
++
++def test_padded_encoder_surface_fds_release(tmp_path):
++    import gc
++    source = tmp_path / "fd-source.mkv"
++    VideoEncoder(frames(3, 192, 320), frame_rate=24).to_file(source, codec="h264_vaapi")
++    transcode_video(source, tmp_path / "warm.mkv", device=DEVICE, codec="hevc_vaapi", size=(190, 318))
++    gc.collect()
++    before = len(os.listdir("/proc/self/fd"))
++    for index in range(8):
++        transcode_video(source, tmp_path / f"fd-{index}.mkv", device=DEVICE, codec="hevc_vaapi", size=(190, 318))
++    gc.collect()
++    assert len(os.listdir("/proc/self/fd")) <= before + 2
++
++
++def test_annex_b_without_global_extradata(tmp_path):
++    output = tmp_path / "visible.h265"
++    source = frames(5, 190, 318)
++    VideoEncoder(source, frame_rate=24).to_file(output, codec="hevc_vaapi", extra_options={"qp": "18"})
++    assert_dimensions(output, 318, 190, 5)
++    rgb = subprocess.run(["ffmpeg", "-v", "error", "-i", str(output), "-pix_fmt", "rgb24",
++                          "-f", "rawvideo", "-"], check=True, capture_output=True).stdout
++    actual = torch.frombuffer(bytearray(rgb), dtype=torch.uint8).reshape(5, 190, 318, 3).permute(0, 3, 1, 2)
++    assert (actual.float() - source.cpu().float()).abs().mean() < 4
+diff --git a/test/test_vaapi_hip_encoding.py b/test/test_vaapi_hip_encoding.py
+index 9fb35c52800401d6c816097ece03e2afca8e7c47..79218e6b55a7f9d1be08727c02f1e357407ea461 100644
+--- a/test/test_vaapi_hip_encoding.py
++++ b/test/test_vaapi_hip_encoding.py
+@@ -132,9 +132,11 @@ def test_av1_capability():
+ 
+ 
+ @pytest.mark.parametrize("width,height", [(160, 192), (192, 162), (194, 194)])
+-def test_hevc_partial_coding_units_rejected(width, height):
+-    with pytest.raises(RuntimeError, match="width multiples of 64"):
+-        VideoEncoder(frames(1, height, width), frame_rate=24).to_tensor("matroska", codec="hevc_vaapi")
++def test_hevc_partial_coding_units_roundtrip(width, height):
++    source = frames(4, height, width)
++    encoded = VideoEncoder(source, frame_rate=24).to_tensor("matroska", codec="hevc_vaapi",
++        extra_options={"qp": "18"})
++    assert_roundtrip(encoded, source)
+ 
+ 
+ @pytest.mark.parametrize("width,height", [(130, 130), (162, 194)])
+diff --git a/test/test_vaapi_hip_transcode.py b/test/test_vaapi_hip_transcode.py
+index a16ec0c8cc4444cb26281c104dca4425a5b6010c..2f2bacd18293c4a466867dc031a717e009e92a21 100644
+--- a/test/test_vaapi_hip_transcode.py
++++ b/test/test_vaapi_hip_transcode.py
+@@ -139,7 +139,7 @@ def test_refuse_overwrite_and_keep_source(clips, tmp_path):
+ 
+ @pytest.mark.parametrize("size,codec,error", [
+     ((129, 128), "h264_vaapi", "even width and height"),
+-    ((128, 130), "hevc_vaapi", "width multiples of 64"),
++    ((128, 130), "av1_vaapi", "width multiples of 64"),
+ ])
+ def test_invalid_output_sizes_clean_up(clips, tmp_path, size, codec, error):
+     destination = tmp_path / "invalid.mkv"
+diff --git a/tools/vaapi/README.md b/tools/vaapi/README.md
+index 1b6c5f6022a585e443f905fea7a4527fdc773868..d5e125c64f8b8493480f7a982175bc281c2f98c1 100644
+--- a/tools/vaapi/README.md
++++ b/tools/vaapi/README.md
+@@ -298,14 +298,28 @@ on gfx1100; the tested gfx90a driver does not support AV1 encoding. Actual
+ availability and minimum/maximum dimensions depend on the codec and VAAPI driver.
+ The tested HEVC encoder requires width at least 130; 192x128 works.
+ 
+-The installed Mesa/FFmpeg stack emits incorrect visible dimensions for HEVC/AV1
+-when width is not a multiple of 64 or height is not a multiple of 16. Independent
+-FFmpeg CLI reproduction confirmed the HEVC issue. Until display cropping is
+-handled correctly, this backend rejects those HEVC/AV1 sizes explicitly.
+-For example, 1920x1080 is supported for H.264; HEVC/AV1 require a compatible size
+-such as 1920x1088. Resizing to that size changes geometry; it is not silent padding
+-or an equivalent replacement for 1080-line output. Cropping metadata fixes remain
+-future work. H.264 roundtrips at 130x130 and 162x194 are validated.
++HEVC supports even visible dimensions, including 1920x1080. The encoder uses
++coded dimensions rounded up to 64x16, replicates the last row/column in GPU NV12
++or P010 memory, and applies FFmpeg hevc_metadata conformance-window cropping to
++both codec extradata and every encoded packet. Padding does not resize the visible
++image. Aligned HEVC and H.264 paths retain their existing behavior. A nonaligned
++direct transcode needs an additional GPU plane copy into the padded encoder pool;
++there is no CPU pixel transfer or RGB round trip. FFmpeg builds must include the
++hevc_metadata filter; missing filters fail explicitly before writing output headers.
++
++The installed Mesa25.2.8 driver overwrites HEVC SPS coded dimensions without
++adding the required crop when the incoming SPS has none. Mesa upstream commit
++7e040483ec8129afa80777bc97072b90ab6ad712 corrects this; Mesa26.2.0 release notes
++include the conformance-window fix. Explicit padded coding works with both the
++older driver and the isolated newer driver without version-based exceptions.
++
++AV1 remains restricted to width multiples of64 and height multiples of16 on this
++tested VCN4 stack. AV1 render size is not general pixel cropping. An isolated
++Mesa27.0.0-devel test still decodes requested1920x1080 as1920x1082. Do not silently
++substitute1920x1088 or rewrite render metadata to claim exact1080-line support.
++MI210 does not expose AV1 encoding. Other hardware generations need separate
++capability/driver validation before changing this restriction.
++H.264 roundtrips at130x130 and162x194 remain validated.
+ 
+ Linear encoder surfaces are allocated from a VAAPI hardware frame pool, exported
+ with read/write permission, imported through the shared checked DMA-BUF/HIP
+@@ -328,7 +342,7 @@ host pixel transfers. The direct import path reuses the validated device matchin
+ and surface checks instead. A new public encoder backend parameter was unnecessary
+ for this first implementation because explicit VAAPI codec names already identify
+ the backend through the existing API. Generic codec aliases remain unchanged.
+-Silently accepting affected HEVC/AV1 dimensions was rejected because the output
++Silently accepting affected AV1 dimensions was rejected because the output
+ bitstream can decode at a different size from the container metadata.
+ 
+ Direct decode-to-encode surface forwarding and YUV-plane resizing belong to the
+@@ -563,10 +577,12 @@ Explicit PQ/HLG and BT2020 tags can describe HDR-coded input; this tensor API do
+ not invent mastering-display/content-light metadata from pixels. Use direct P010
+ transcoding to preserve existing static HDR metadata. No automatic HDR inference.
+ 
+-Current HEVC/AV1 width-multiple-64 and height-multiple-16 guards still apply, as do
+-hardware codec minimum dimensions. On this stack HEVC rejects 128-pixel width at
++AV1 width-multiple-64 and height-multiple-16 guards and hardware codec minimum
++dimensions still apply. HEVC uses the explicit padded/cropped path described above.
++On this stack HEVC rejects 128-pixel width at
+ encoder initialization; positive tests use supported widths of 256 and above.
+-No automatic padding or display-crop fix is introduced by this tensor change.
++The original P010 tensor stage did not introduce padding; the later HEVC
++dimension fix applies to both NV12 and P010 tensor encoding/transcoding.
+ 
+ Independent raw YUV references and actual Main10/AV1 decoding verify precision,
+ colour/range, fractional timestamps, layout, batches, current streams and invalid
+@@ -763,7 +779,7 @@ continuity allows the input clock's quantization uncertainty, not accumulated dr
+ Audio conversion, gap filling and silence trimming are never implicit.
+ 
+ Runtime validation uses the isolated `torchcodec_streams_dev/work/test-venv`,
+-FFmpeg6.1.1, W7900/gfx1100 and MI210/gfx90a. Existing HEVC/AV1 alignment and HDR
++FFmpeg6.1.1, W7900/gfx1100 and MI210/gfx90a. Existing AV1 alignment and HDR
+ restrictions remain. Asynchronous pipelining is a separate subsequent stage.
+ 
+ 
