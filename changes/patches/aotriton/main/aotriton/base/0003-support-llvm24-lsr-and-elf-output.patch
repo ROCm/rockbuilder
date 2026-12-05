@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Sat, 05 Dec 2026 21:38:40 -0000
+Subject: [PATCH] Support current LLVM LSR and ELF reporting
+
+AOTriton gfx1201 compilation and ELF checks failed.
+
+Reason:
+- LLVM 24 migrated lsr-drop-solution from cl::opt
+  to per-context ScalarOptions. The old setter
+  rejects it. AMDGPU already defaults to dropping
+  unprofitable LSR solutions in the tested SDK.
+- The installed ELF tool prints AMD GPU architecture
+  instead of EM_AMDGPU. The parser kept only AMD.
+
+Fix:
+- Remove the redundant true LSR override from
+  shared AMDGPU attention compilation hints.
+- Normalize the two known AMDGPU machine spellings
+  while retaining rejection of other machines.
+  Keep target and kernel metadata verification.
+
+Testing:
+- Three ELF parser cases pass, including x86
+  rejection. The formerly failing gfx1201 BF16
+  forward kernel compiles and passes ELF checks.
+- Companion FlyDSL fixes and the installed
+  rocm_dev_10_4_0_36db79a SDK are required.
+- No attention numerical or performance claim.
+
+Compiler versions:
+- Both compared SDKs report LLVM 24.0.0git.
+  This is not an LLVM 23 versus 24 comparison.
+- TheRock 10.2.0 installed on nicki reports:
+  Upstream LLVM revision:
+  bdc35841c97ff51400273b91d7bc05c96e19c2d9
+  Clang +PATCHED identifier:
+  40a5e32542cf4f880ebac8b1a243d9150ee8f984
+- TheRock dev SDK rocm_dev_10_4_0_36db79a reports:
+  Upstream LLVM revision:
+  d196b6e0be625ae654e4d7e06bbeba0e380b51f4
+  Clang +PATCHED identifier:
+  37e297d5037950fdddb8f375aa6f0755cd6e7bb0
+- Runtime compiler checks used the dev SDK.
+  The 10.2.0 comparison inspected headers, source
+  and ELF-tool output only. No 10.2.0 rebuild or
+  kernel runtime validation was performed.
+- In 10.2.0, lsr-drop-solution is a legacy
+  cl::opt<cl::boolOrDefault>. Dev moved it into
+  ScalarOptions as an OptionalBoolField.
+- AMDGPU TTI returns true for dropping
+  unprofitable LSR solutions in both inspected
+  sources, so removing the true hint preserves
+  that target default across these snapshots.
+- Installed 10.2.0 llvm-readelf prints EM_AMDGPU.
+  The dev SDK tool prints AMD GPU architecture.
+  This is observed tool output, not a claim that
+  every LLVM 24 build changes its ELF spelling.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+diff --git a/modules/flash/flyc/fmha_utils.py b/modules/flash/flyc/fmha_utils.py
+index 56a1cfa..8e16d87 100644
+--- a/modules/flash/flyc/fmha_utils.py
++++ b/modules/flash/flyc/fmha_utils.py
+@@ -1460,7 +1460,9 @@ COMPILE_HINTS = {
+     "unsafe_fp_math": True,
+     "llvm_options": {
+         "enable-post-misched": False,
+-        "lsr-drop-solution": True,
++        # LLVM 24 moved lsr-drop-solution out of the cl::opt registry.
++        # AMDGPU's shouldDropLSRSolutionIfLessProfitable() already returns
++        # true, so the previous explicit True override is redundant here.
+     },
+ }
+ 
+diff --git a/python/flyc_compile.py b/python/flyc_compile.py
+index 3c64cb2..e953961 100644
+--- a/python/flyc_compile.py
++++ b/python/flyc_compile.py
+@@ -769,7 +769,7 @@ def _extract_hsaco(jf) -> bytes:
+     return blobs[0]
+ 
+ 
+-_RE_MACHINE = re.compile(r'Machine:\s*(\S+)')
++_RE_MACHINE = re.compile(r'Machine:\s*(EM_AMDGPU|AMD GPU architecture|\S+)')
+ # `[^\s,]+`, not `\S+`, for the arch name. `readelf` prints the flags as a
+ # comma-separated list whose first entry is the arch and whose remaining entries
+ # are the target features, and gfx950 is the first arch here to have any:
+@@ -823,7 +823,8 @@ def _elf_metadata(report: str) -> dict:
+     explicit = [int(o) + int(n) for o, n, kind in _RE_KERNARG.findall(report)
+                 if not kind.startswith('hidden_')]
+     return dict(
+-        machine=machine.group(1) if machine else None,
++        machine=("EM_AMDGPU" if machine.group(1) == "AMD GPU architecture" else machine.group(1))
++        if machine else None,
+         flags_hex=flags.group(1) if flags else None,
+         flags_arch=flags.group(2) if flags else None,
+         kernel_name=kernel_name.group(1) if kernel_name else None,
+diff --git a/python/test/test_flyc_elf_machine.py b/python/test/test_flyc_elf_machine.py
+new file mode 100644
+index 0000000..9860d98
+--- /dev/null
++++ b/python/test/test_flyc_elf_machine.py
+@@ -0,0 +1,15 @@
++import pytest
++
++from aotriton.flyc_compile import _elf_metadata, _verify_elf
++
++
++@pytest.mark.parametrize("machine", ["EM_AMDGPU (0xE0)", "AMD GPU architecture"])
++def test_amdgpu_machine_spellings(machine):
++    report = f"Machine: {machine}\nFlags: 0x4e, gfx1201\n"
++    assert _elf_metadata(report)["machine"] == "EM_AMDGPU"
++
++
++def test_non_amdgpu_machine_is_rejected():
++    report = "Machine: Advanced Micro Devices X86-64\nFlags: 0x0, x86_64\n"
++    with pytest.raises(RuntimeError, match="expected Machine EM_AMDGPU"):
++        _verify_elf(_elf_metadata(report), "gfx1201", report)
