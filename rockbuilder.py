@@ -767,11 +767,11 @@ def verify_rocm_sdk_install(rcb_cfg_reader, app_manager, rock_builder_home_dir):
     rocm_home = rcb_cfg_reader.get_configured_and_existing_rocm_sdk_home()
     build_config = rcb_cfg_reader.get_rocm_sdk_build_config()
     if rocm_home:
+        configure_gpu_targets_from_config(rcb_cfg_reader)
         installed_sdk = get_rocm_sdk_env_variables(
             Path(rocm_home), False, False
         )
         if installed_sdk:
-            configure_gpu_targets_from_config(rcb_cfg_reader)
             if build_config:
                 os.environ[
                     rcb_const.RCB__ENV_VAR__ROCM_SDK_INSTALL_DIR

@@ -160,7 +160,7 @@ def get_installed_gpu_list_str(exec_dir: Path) -> str:
     is_posix = _is_posix()
     if is_posix:
         if exec_dir is not None:
-            exec_cmd = "rocm_agent_enumerator"
+            exec_cmd = (Path(exec_dir).resolve() / "rocm_agent_enumerator").as_posix()
             #print("exec_dir: " + str(exec_dir))
             #print("exec_cmd: " + exec_cmd)
             result = subprocess.run(
