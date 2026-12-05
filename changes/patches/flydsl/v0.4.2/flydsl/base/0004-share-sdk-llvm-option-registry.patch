@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Sat, 05 Dec 2026 21:38:40 -0000
+Subject: [PATCH] Share the LLVM registry with a shared SDK
+
+FlyDSL could not find enable-post-misched.
+
+Reason:
+- Static LLVMSupport created a private option
+  registry alongside the SDK shared libLLVM.
+  The codegen option exists in the shared library.
+
+Fix:
+- Use the shared LLVM target for support linkage
+  when that target is a shared library. Retain
+  static support for SDKs without shared LLVM.
+- Exclude static support and demangle libraries
+  from Python CAPI aggregation in shared mode.
+- Keep unknown-option failures explicit.
+
+Testing:
+- Rebuild FlyPythonModules against LLVM 24.
+- Scheduler-option round trip and unknown-option
+  regression checks pass on nicki.
+- Formerly failing gfx1201 kernel compiles with
+  the companion syntax and AOTriton fixes.
+
+Compiler versions:
+- Both compared SDKs report LLVM 24.0.0git.
+  This is not an LLVM 23 versus 24 comparison.
+- TheRock 10.2.0 installed on nicki reports:
+  Upstream LLVM revision:
+  bdc35841c97ff51400273b91d7bc05c96e19c2d9
+  Clang +PATCHED identifier:
+  40a5e32542cf4f880ebac8b1a243d9150ee8f984
+- TheRock dev SDK rocm_dev_10_4_0_36db79a reports:
+  Upstream LLVM revision:
+  d196b6e0be625ae654e4d7e06bbeba0e380b51f4
+  Clang +PATCHED identifier:
+  37e297d5037950fdddb8f375aa6f0755cd6e7bb0
+- Runtime compiler checks used the dev SDK.
+  The 10.2.0 comparison inspected headers, source
+  and ELF-tool output only. No 10.2.0 rebuild or
+  kernel runtime validation was performed.
+- Shared-registry failure is a linkage issue,
+  not a proven LLVM 23/24 or snapshot transition.
+  Both installed SDKs provide shared LLVM.
+  Static LLVMSupport mixed with that shared LLVM
+  can create a separate command-line registry.
+- The shared-link fix was built on dev only.
+  Shared/static selection supports both layouts;
+  static-SDK fallback was not runtime-tested.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 58b57ca..f965e25 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -9,6 +9,16 @@ option(FLY_UNITTEST "Build Fly Unit Tests" OFF)
+ 
+ find_package(MLIR REQUIRED CONFIG)
+ 
++# A shared LLVM SDK must use one command-line option registry. Mixing a
++# private static LLVMSupport copy with libLLVM hides codegen options.
++set(FLY_LLVM_SUPPORT_LIB LLVMSupport)
++if(TARGET LLVM)
++  get_target_property(_fly_llvm_type LLVM TYPE)
++  if(_fly_llvm_type STREQUAL "SHARED_LIBRARY")
++    set(FLY_LLVM_SUPPORT_LIB LLVM)
++  endif()
++endif()
++
+ message(STATUS "Found MLIR: ${MLIR_DIR}")
+ 
+ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+diff --git a/lib/CAPI/LlvmConfig/CMakeLists.txt b/lib/CAPI/LlvmConfig/CMakeLists.txt
+index 845d829..23d7b7a 100644
+--- a/lib/CAPI/LlvmConfig/CMakeLists.txt
++++ b/lib/CAPI/LlvmConfig/CMakeLists.txt
+@@ -3,5 +3,5 @@
+ add_mlir_public_c_api_library(MLIRCPILLVMOption
+   llvm.cc
+   LINK_LIBS PUBLIC
+-  LLVMSupport
++  ${FLY_LLVM_SUPPORT_LIB}
+ )
+diff --git a/python/mlir_flydsl/CMakeLists.txt b/python/mlir_flydsl/CMakeLists.txt
+index c044dec..e726ce1 100644
+--- a/python/mlir_flydsl/CMakeLists.txt
++++ b/python/mlir_flydsl/CMakeLists.txt
+@@ -52,7 +52,7 @@ declare_mlir_python_extension(FlyPythonSources.Core.fly
+     TiledOpTraits.cpp
+     FlyExtension.cpp
+   PRIVATE_LINK_LIBS
+-    LLVMSupport
++    ${FLY_LLVM_SUPPORT_LIB}
+ )
+ 
+ if(FLYDSL_HAS_ROCDL)
+@@ -64,7 +64,7 @@ if(FLYDSL_HAS_ROCDL)
+     SOURCES
+       FlyROCDLExtension.cpp
+     PRIVATE_LINK_LIBS
+-      LLVMSupport
++      ${FLY_LLVM_SUPPORT_LIB}
+   )
+ endif()
+ 
+@@ -88,7 +88,7 @@ declare_mlir_python_extension(FlyPythonSources.RegisterEverything
+   SOURCES
+     FlyRegisterEverything.cpp
+   PRIVATE_LINK_LIBS
+-    LLVMSupport
++    ${FLY_LLVM_SUPPORT_LIB}
+   EMBED_CAPI_LINK_LIBS
+     MLIRCAPIIR
+     MLIRCPIFly
+@@ -132,6 +132,14 @@ add_mlir_python_common_capi_library(FlyPythonCAPI
+   DECLARED_SOURCES ${MLIRFlyDSLSources}
+ )
+ 
++# Imported MLIR CAPI dependencies can explicitly name LLVM archives.
++# Exclude those from aggregation when sharing the SDK LLVM registry.
++if(FLY_LLVM_SUPPORT_LIB STREQUAL "LLVM")
++  set_property(TARGET FlyPythonCAPI APPEND PROPERTY
++    MLIR_AGGREGATE_EXCLUDE_LIBS LLVMSupport LLVMDemangle)
++  target_link_libraries(FlyPythonCAPI PRIVATE LLVM)
++endif()
++
+ # ---------------------------------------------------------------------------
+ # Symbol visibility: prevent LLVM/MLIR internals from leaking out of
+ # FlyPythonCAPI.so, which would conflict with ROCm's own LLVM
+diff --git a/tests/unit/test_llvm_shared_registry.py b/tests/unit/test_llvm_shared_registry.py
+new file mode 100644
+index 0000000..f491484
+--- /dev/null
++++ b/tests/unit/test_llvm_shared_registry.py
+@@ -0,0 +1,18 @@
++# SPDX-License-Identifier: Apache-2.0
++
++import pytest
++
++from flydsl._mlir._mlir_libs import _mlirDialectsFly
++
++
++def test_codegen_scheduler_option_round_trip():
++    previous = _mlirDialectsFly.set_llvm_option_bool("enable-post-misched", False)
++    try:
++        assert _mlirDialectsFly.set_llvm_option_bool("enable-post-misched", True) is False
++    finally:
++        _mlirDialectsFly.set_llvm_option_bool("enable-post-misched", previous)
++
++
++def test_unknown_option_still_fails():
++    with pytest.raises(RuntimeError, match="Unknown LLVM option"):
++        _mlirDialectsFly.set_llvm_option_bool("flydsl-test-unknown-option", False)
