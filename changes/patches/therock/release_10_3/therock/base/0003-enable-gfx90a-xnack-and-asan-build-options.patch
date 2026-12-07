@@ -1,0 +1,122 @@
+From 6791f17d1462617a6929c51a9c6ec18e439cd475 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 18:22:31 -0800
+Subject: [PATCH] Enable explicit XNACK targets and ASAN on TheRock main
+
+Register explicit XNACK variants for gfx906, gfx908,
+gfx90a, gfx942, and gfx950 without adding variants to
+the broad target families. Preserve the project
+exclusions for those targets.
+
+Enable gfx906 and gfx90a XNACK targets in full ASAN
+builds. Current main already handles gfx90a in the
+sanitizer expression, so extend that expression to
+gfx906 while retaining upstream HIP architecture setup.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ cmake/therock_amdgpu_targets.cmake | 47 ++++++++++++++++++++++++++++++
+ cmake/therock_sanitizers.cmake     |  4 +--
+ 2 files changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/cmake/therock_amdgpu_targets.cmake b/cmake/therock_amdgpu_targets.cmake
+index 9ca7839..d39c6e0 100644
+--- a/cmake/therock_amdgpu_targets.cmake
++++ b/cmake/therock_amdgpu_targets.cmake
+@@ -77,24 +77,71 @@ therock_add_amdgpu_target(gfx906 "Radeon VII / MI50 CDNA" FAMILY dgpu-all gfx906
+     rocprofiler-compute # https://github.com/ROCm/TheRock/issues/2892
+ )
+ 
++# Explicit gfx906 XNACK targets.
++therock_add_amdgpu_target(gfx906:xnack- "Radeon VII / MI50 CDNA"
++  EXCLUDE_TARGET_PROJECTS
++    hipBLASLt # https://github.com/ROCm/TheRock/issues/1062
++    hipSPARSELt # https://github.com/ROCm/TheRock/issues/2042
++    composable_kernel # https://github.com/ROCm/TheRock/issues/1245
++    rocWMMA # https://github.com/ROCm/TheRock/issues/1944
++    hipTensor # https://github.com/ROCm/TheRock/issues/2074
++    rocprofiler-compute # https://github.com/ROCm/TheRock/issues/2892
++)
++therock_add_amdgpu_target(gfx906:xnack+ "Radeon VII / MI50 CDNA"
++  EXCLUDE_TARGET_PROJECTS
++    hipBLASLt # https://github.com/ROCm/TheRock/issues/1062
++    hipSPARSELt # https://github.com/ROCm/TheRock/issues/2042
++    composable_kernel # https://github.com/ROCm/TheRock/issues/1245
++    rocWMMA # https://github.com/ROCm/TheRock/issues/1944
++    hipTensor # https://github.com/ROCm/TheRock/issues/2074
++    rocprofiler-compute # https://github.com/ROCm/TheRock/issues/2892
++)
++
+ # gfx908 (separate family - different instruction support from gfx906/gfx90a)
+ therock_add_amdgpu_target(gfx908 "MI100 CDNA" FAMILY dcgpu-all gfx908-dcgpu
+   EXCLUDE_TARGET_PROJECTS
+     hipSPARSELt # https://github.com/ROCm/TheRock/issues/2042
+ )
+ 
++# Explicit gfx908 XNACK targets.
++therock_add_amdgpu_target(gfx908:xnack- "MI100 CDNA"
++  EXCLUDE_TARGET_PROJECTS
++    hipSPARSELt # https://github.com/ROCm/TheRock/issues/2042
++)
++therock_add_amdgpu_target(gfx908:xnack+ "MI100 CDNA"
++  EXCLUDE_TARGET_PROJECTS
++    hipSPARSELt # https://github.com/ROCm/TheRock/issues/2042
++)
++
+ # gfx90a (separate family - different instruction support from gfx906/gfx908)
+ therock_add_amdgpu_target(gfx90a "MI210/250 CDNA" FAMILY dcgpu-all gfx90a-dcgpu
+   EXCLUDE_TARGET_PROJECTS
+     hipSPARSELt # https://github.com/ROCm/TheRock/issues/2042
+ )
+ 
++therock_add_amdgpu_target(gfx90a:xnack- "MI210/250 CDNA"
++  EXCLUDE_TARGET_PROJECTS
++    hipSPARSELt # https://github.com/ROCm/TheRock/issues/2042
++)
++
++# gfx90a (separate family - different instruction support from gfx906/gfx908)
++therock_add_amdgpu_target(gfx90a:xnack+ "MI210/250 CDNA"
++  EXCLUDE_TARGET_PROJECTS
++    hipSPARSELt # https://github.com/ROCm/TheRock/issues/2042
++)
++
+ # gfx94X family
+ therock_add_amdgpu_target(gfx942 "MI300A/MI300X CDNA" FAMILY dcgpu-all gfx94X-all gfx94X-dcgpu)
+ 
++therock_add_amdgpu_target(gfx942:xnack- "MI300A/MI300X CDNA")
++therock_add_amdgpu_target(gfx942:xnack+ "MI300A/MI300X CDNA")
++
+ # gfx950
+ therock_add_amdgpu_target(gfx950 "MI350X/MI355X CDNA" FAMILY dcgpu-all gfx950-all gfx950-dcgpu)
+ 
++therock_add_amdgpu_target(gfx950:xnack- "MI350X/MI355X CDNA")
++therock_add_amdgpu_target(gfx950:xnack+ "MI350X/MI355X CDNA")
++
+ # gfx101X family
+ therock_add_amdgpu_target(gfx1010 "AMD RX 5700" FAMILY dgpu-all gfx101X-all gfx101X-dgpu
+   EXCLUDE_TARGET_PROJECTS
+diff --git a/cmake/therock_sanitizers.cmake b/cmake/therock_sanitizers.cmake
+index a9ea686..4d3aee5 100644
+--- a/cmake/therock_sanitizers.cmake
++++ b/cmake/therock_sanitizers.cmake
+@@ -34,7 +34,7 @@ function(therock_sanitizer_configure
+   endif()
+ 
+   # Our own toolchains get ASAN enabled consistently.
+-  # ASAN: Full host+device address sanitizer (xnack+ GPU targets for gfx942, gfx950)
++  # ASAN: Full host+device address sanitizer (xnack+ GPU targets for gfx906, gfx90a, gfx942, gfx950)
+   # HOST_ASAN: Host-only address sanitizer (no device-side instrumentation)
+   # TSAN: Thread sanitizer.
+   set(_stanza)
+@@ -106,7 +106,7 @@ function(therock_sanitizer_configure
+     # Device-side instrumentation: applied for full ASAN and TSAN, not HOST_ASAN.
+     # Filter GPU_TARGETS to enable xnack+ mode only for gfx targets that support it.
+     if(_sanitizer STREQUAL "ASAN" OR _sanitizer STREQUAL "TSAN")
+-      string(APPEND _stanza "list(TRANSFORM GPU_TARGETS REPLACE \"^(gfx90a|gfx942|gfx950)$\" \"\\\\1:xnack+\")\n")
++      string(APPEND _stanza "list(TRANSFORM GPU_TARGETS REPLACE \"^(gfx906|gfx90a|gfx942|gfx950)$\" \"\\\\1:xnack+\")\n")
+       string(APPEND _stanza "set(AMDGPU_TARGETS \"\${GPU_TARGETS}\")\n")
+       string(APPEND _stanza "set(CMAKE_HIP_ARCHITECTURES \"\${GPU_TARGETS}\")\n")
+       string(APPEND _stanza "message(STATUS \"Override ${_sanitizer} GPU_TARGETS = \${GPU_TARGETS}\")\n")
+-- 
+2.43.0
+

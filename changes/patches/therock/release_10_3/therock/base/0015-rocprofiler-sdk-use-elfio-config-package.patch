@@ -1,0 +1,50 @@
+From d7f7be25d3ebf022e31b23ac37469b6bac3464c2 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 18:41:52 -0800
+Subject: [PATCH] Use the ELFIO config package in rocprofiler-sdk
+
+Require the bundled ELFIO CMake config when rocprofiler-sdk uses the ELFIO package supplied by TheRock.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ .../0008-rocprofiler-sdk-elfio-config.patch   | 28 +++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+ create mode 100644 patches/amd-mainline/rocm-systems/0008-rocprofiler-sdk-elfio-config.patch
+
+diff --git a/patches/amd-mainline/rocm-systems/0008-rocprofiler-sdk-elfio-config.patch b/patches/amd-mainline/rocm-systems/0008-rocprofiler-sdk-elfio-config.patch
+new file mode 100644
+index 0000000..0ced94d
+--- /dev/null
++++ b/patches/amd-mainline/rocm-systems/0008-rocprofiler-sdk-elfio-config.patch
+@@ -0,0 +1,28 @@
++From a91486dc0d9a8b5ceb2299e6f8bdb7d91123b060 Mon Sep 17 00:00:00 2001
++From: Mika Laitio <mika.laitio@amd.com>
++Date: Wed, 2 Dec 2026 18:35:50 -0800
++Subject: [PATCH] Use ELFIO CMake config in rocprofiler-sdk
++
++When TheRock provides ELFIO, require its CMake
++config package instead of allowing a Find module
++to satisfy the lookup. This preserves the bundled
++ELFIO path with ROCPROFILER_BUILD_ELFIO=OFF.
++
++Signed-off-by: Mika Laitio <mika.laitio@amd.com>
++---
++ projects/rocprofiler-sdk/external/CMakeLists.txt | 2 +-
++ 1 file changed, 1 insertion(+), 1 deletion(-)
++
++diff --git a/projects/rocprofiler-sdk/external/CMakeLists.txt b/projects/rocprofiler-sdk/external/CMakeLists.txt
++index a5b17cf..b28ce49 100644
++--- a/projects/rocprofiler-sdk/external/CMakeLists.txt
+++++ b/projects/rocprofiler-sdk/external/CMakeLists.txt
++@@ -226,7 +226,7 @@ if(ROCPROFILER_BUILD_ELFIO)
++                                    INTERFACE ${ELFIO_INCLUDE_DIR})
++     endif()
++ else()
++-    find_package(elfio REQUIRED GLOBAL)
+++    find_package(elfio CONFIG REQUIRED GLOBAL)
++     target_link_libraries(rocprofiler-sdk-elfio INTERFACE elfio::elfio)
++ endif()
++ 
+-- 
+2.43.0
+

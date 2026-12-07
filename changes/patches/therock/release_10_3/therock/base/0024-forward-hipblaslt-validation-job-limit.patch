@@ -1,0 +1,27 @@
+From 41130e7c7998163f3725f28555dfa192a69537f4 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 18:41:53 -0800
+Subject: [PATCH] Forward hipBLASLt validation job limit
+
+Pass the TensileLite parallel level into hipBLASLt. Current rocm-libraries already uses this value to limit validation workers.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ math-libs/BLAS/CMakeLists.txt | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/math-libs/BLAS/CMakeLists.txt b/math-libs/BLAS/CMakeLists.txt
+index 4adadda..6927dd2 100644
+--- a/math-libs/BLAS/CMakeLists.txt
++++ b/math-libs/BLAS/CMakeLists.txt
+@@ -180,6 +180,7 @@ therock_cmake_subproject_declare(hipBLASLt
+   CMAKE_ARGS
+     -DHIP_PLATFORM=amd
+     -DHIPBLASLT_ENABLE_BLIS=OFF  # TODO: Evaluate
++    -DTENSILELITE_BUILD_PARALLEL_LEVEL=${TENSILELITE_BUILD_PARALLEL_LEVEL}
+     "-DTENSILELITE_BUILD_TESTING=${_tensilelite_build_testing}"
+     "-DTENSILELITE_ENABLE_CLIENT=${_tensilelite_build_testing}"
+     -DHIPBLASLT_BUILD_TESTING=${THEROCK_BUILD_TESTING}
+-- 
+2.43.0
+

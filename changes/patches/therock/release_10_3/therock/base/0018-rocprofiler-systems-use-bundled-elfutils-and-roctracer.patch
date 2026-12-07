@@ -1,0 +1,42 @@
+From e423085f2a0da981db9c979c46712151006efe6d Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 18:41:52 -0800
+Subject: [PATCH] Supply rocprofiler-systems dependencies from TheRock
+
+Build roctracer before rocprofiler-systems so its CMake lookup can find the library. Disable rocprofiler-systems internal elfutils build only when TheRock supplies the bundled dependency.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+diff --git a/profiler/CMakeLists.txt b/profiler/CMakeLists.txt
+--- a/profiler/CMakeLists.txt
++++ b/profiler/CMakeLists.txt
+@@ -458,6 +458,13 @@
+     set(_rocprofsys_build_libiberty ON)
+   endif()
+ 
++  # Use the bundled elfutils only when TheRock supplies it.
++  if(THEROCK_BUNDLED_ELFUTILS)
++    set(_rocprofsys_build_elfutils OFF)
++  else()
++    set(_rocprofsys_build_elfutils ON)
++  endif()
++
+   set(_rocprofiler_systems_hipfile_dep)
+   set(_rocprofsys_use_hipfile OFF)
+   if(THEROCK_ENABLE_HIPFILE)
+@@ -477,6 +484,7 @@
+     CMAKE_ARGS
+       -DHIP_PLATFORM=amd
+       -DROCPROFSYS_BUILD_LIBIBERTY="${_rocprofsys_build_libiberty}"
++      -DROCPROFSYS_BUILD_ELFUTILS="${_rocprofsys_build_elfutils}"
+       -DROCPROFSYS_BUILD_DYNINST=ON
+       -DROCPROFSYS_INSTALL_TESTING="${THEROCK_BUILD_TESTING}"
+       -DROCPROFSYS_BUILD_TESTING="${THEROCK_BUILD_TESTING}"
+@@ -503,6 +511,7 @@
+       therock-googletest
+       therock-nlohmann-json
+       therock-spdlog
++      roctracer
+     RUNTIME_DEPS
+       amdsmi
+       aqlprofile
