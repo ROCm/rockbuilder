@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Sat, 05 Dec 2026 19:10:13 -0800
+Subject: [PATCH] amd-mesa: Forward dependency pkg-config directories
+
+Meson only receives the hard-coded libdrm path,
+ignoring other declared TheRock dependencies.
+
+Reason:
+- CMake dependency-provider search prefixes do
+  not propagate into external Meson commands.
+
+Fix:
+- Forward THEROCK_PKG_CONFIG_DIRS into both
+  Mesa setup phases, retaining the original
+  libdrm path as a fallback.
+- Deduplicate directories and serialize them
+  as Meson's comma-separated path array.
+- This plumbing is independent of codec choices.
+
+Testing:
+- Isolated CMake configuration passes.
+- Both generated Meson commands receive the
+  supplied dependency search directories.
+- SDK pkg-config resolves libelf and libdrm.
+- Split patch series reproduces the source.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+diff --git a/third-party/sysdeps/linux/amd-mesa/CMakeLists.txt b/third-party/sysdeps/linux/amd-mesa/CMakeLists.txt
+index 9baa0cf..e528ff1 100644
+--- a/third-party/sysdeps/linux/amd-mesa/CMakeLists.txt
++++ b/third-party/sysdeps/linux/amd-mesa/CMakeLists.txt
+@@ -51,6 +51,15 @@ endif()
+ include("${THEROCK_SOURCE_DIR}/cmake/therock_meson_env.cmake")
+ therock_get_meson_compiler_env(_meson_cc _meson_cxx)
+ 
++# Meson does not consume CMake's dependency provider. Forward all declared
++# dependency pkg-config directories into both setup phases.
++set(_mesa_pkg_config_dirs ${THEROCK_PKG_CONFIG_DIRS})
++list(APPEND _mesa_pkg_config_dirs
++  "${CMAKE_CURRENT_BINARY_DIR}/../../../libdrm/build/dist/lib/rocm_sysdeps/lib/pkgconfig"
++)
++list(REMOVE_DUPLICATES _mesa_pkg_config_dirs)
++list(JOIN _mesa_pkg_config_dirs "," _mesa_pkg_config_dirs)
++
+ set(PATCH_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/../patch_source")
+ 
+ add_custom_target(
+@@ -79,7 +88,7 @@ add_custom_target(
+         -Dva-libs-path="/lib"
+         -Dallow-fallback-for=libva # NOTE: Use local build of VA library
+         -Dforce_fallback_for=libva # NOTE: Enforce local build, if public VA found
+-        -Dpkg_config_path="${CMAKE_CURRENT_BINARY_DIR}"/../../../libdrm/build/dist/lib/rocm_sysdeps/lib/pkgconfig
++        "-Dpkg_config_path=${_mesa_pkg_config_dirs}"
+         -Degl=disabled
+         -Dgallium-drivers=radeonsi
+         -Dgallium-rusticl=false
+@@ -125,7 +134,7 @@ add_custom_target(
+         -Dva-libs-path="/lib"
+         -Dallow-fallback-for=libva # NOTE: Use local build of VA library
+         -Dforce_fallback_for=libva # NOTE: Enforce local build, if public VA found
+-        -Dpkg_config_path="${CMAKE_CURRENT_BINARY_DIR}"/../../../libdrm/build/dist/lib/rocm_sysdeps/lib/pkgconfig
++        "-Dpkg_config_path=${_mesa_pkg_config_dirs}"
+         -Degl=disabled
+         -Dgallium-drivers=radeonsi
+         -Dgallium-rusticl=false

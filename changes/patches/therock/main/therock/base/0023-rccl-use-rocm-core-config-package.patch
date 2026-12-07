@@ -7,15 +7,15 @@ Require CMake config mode for the rocm-core lookup while keeping the existing fu
 
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
- .../0015-rccl-rocm-core-config.patch          | 28 +++++++++++++++++++
+ .../0011-rccl-rocm-core-config.patch          | 28 +++++++++++++++++++
  1 file changed, 28 insertions(+)
- create mode 100644 patches/amd-mainline/rocm-systems/0015-rccl-rocm-core-config.patch
+ create mode 100644 patches/amd-mainline/rocm-systems/0011-rccl-rocm-core-config.patch
 
-diff --git a/patches/amd-mainline/rocm-systems/0015-rccl-rocm-core-config.patch b/patches/amd-mainline/rocm-systems/0015-rccl-rocm-core-config.patch
+diff --git a/patches/amd-mainline/rocm-systems/0011-rccl-rocm-core-config.patch b/patches/amd-mainline/rocm-systems/0011-rccl-rocm-core-config.patch
 new file mode 100644
 index 0000000..6761e0e
 --- /dev/null
-+++ b/patches/amd-mainline/rocm-systems/0015-rccl-rocm-core-config.patch
++++ b/patches/amd-mainline/rocm-systems/0011-rccl-rocm-core-config.patch
 @@ -0,0 +1,28 @@
 +From 864b3d9381237edea078c4502b41697724308c57 Mon Sep 17 00:00:00 2001
 +From: Mika Laitio <mika.laitio@amd.com>

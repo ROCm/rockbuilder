@@ -18,13 +18,13 @@ Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
  ...e-amd-gpus-to-list-of-supported-GPUs.patch | 56 +++++++++++++++++++
  1 file changed, 56 insertions(+)
- create mode 100644 patches/amd-mainline/rocm-systems/0005-rccl-add-more-amd-gpus-to-list-of-supported-GPUs.patch
+ create mode 100644 patches/amd-mainline/rocm-systems/0006-rccl-add-more-amd-gpus-to-list-of-supported-GPUs.patch
 
-diff --git a/patches/amd-mainline/rocm-systems/0005-rccl-add-more-amd-gpus-to-list-of-supported-GPUs.patch b/patches/amd-mainline/rocm-systems/0005-rccl-add-more-amd-gpus-to-list-of-supported-GPUs.patch
+diff --git a/patches/amd-mainline/rocm-systems/0006-rccl-add-more-amd-gpus-to-list-of-supported-GPUs.patch b/patches/amd-mainline/rocm-systems/0006-rccl-add-more-amd-gpus-to-list-of-supported-GPUs.patch
 new file mode 100644
 index 0000000..e8d9f90
 --- /dev/null
-+++ b/patches/amd-mainline/rocm-systems/0005-rccl-add-more-amd-gpus-to-list-of-supported-GPUs.patch
++++ b/patches/amd-mainline/rocm-systems/0006-rccl-add-more-amd-gpus-to-list-of-supported-GPUs.patch
 @@ -0,0 +1,56 @@
 +From da4ecc349849f97efb5ec72017cb376d6fae7913 Mon Sep 17 00:00:00 2001
 +From: Mika Laitio <mika.laitio@amd.com>

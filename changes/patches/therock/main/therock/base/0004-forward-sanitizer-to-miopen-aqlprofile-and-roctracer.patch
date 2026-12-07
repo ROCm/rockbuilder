@@ -8,14 +8,14 @@ Forward the selected sanitizer to MIOpen, aqlprofile and roctracer. The nested f
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
  ml-libs/CMakeLists.txt                        |  1 +
- .../0006-miopen-asan-relocation.patch         | 30 ++++++++++++++++++
- .../0012-aqlprofile-asan-tests.patch          | 30 ++++++++++++++++++
- .../0013-roctracer-asan-tests.patch           | 31 +++++++++++++++++++
+ .../0001-miopen-asan-relocation.patch         | 30 ++++++++++++++++++
+ .../0003-aqlprofile-asan-tests.patch          | 30 ++++++++++++++++++
+ .../0004-roctracer-asan-tests.patch           | 31 +++++++++++++++++++
  profiler/CMakeLists.txt                       |  2 ++
  5 files changed, 94 insertions(+)
- create mode 100644 patches/amd-mainline/rocm-libraries/0006-miopen-asan-relocation.patch
- create mode 100644 patches/amd-mainline/rocm-systems/0012-aqlprofile-asan-tests.patch
- create mode 100644 patches/amd-mainline/rocm-systems/0013-roctracer-asan-tests.patch
+ create mode 100644 patches/amd-mainline/rocm-libraries/0001-miopen-asan-relocation.patch
+ create mode 100644 patches/amd-mainline/rocm-systems/0003-aqlprofile-asan-tests.patch
+ create mode 100644 patches/amd-mainline/rocm-systems/0004-roctracer-asan-tests.patch
 
 diff --git a/ml-libs/CMakeLists.txt b/ml-libs/CMakeLists.txt
 index 33c750f..7586054 100644
@@ -29,11 +29,11 @@ index 33c750f..7586054 100644
      CMAKE_INCLUDES
        therock_explicit_finders.cmake
      COMPILER_TOOLCHAIN
-diff --git a/patches/amd-mainline/rocm-libraries/0006-miopen-asan-relocation.patch b/patches/amd-mainline/rocm-libraries/0006-miopen-asan-relocation.patch
+diff --git a/patches/amd-mainline/rocm-libraries/0001-miopen-asan-relocation.patch b/patches/amd-mainline/rocm-libraries/0001-miopen-asan-relocation.patch
 new file mode 100644
 index 0000000..d569b2c
 --- /dev/null
-+++ b/patches/amd-mainline/rocm-libraries/0006-miopen-asan-relocation.patch
++++ b/patches/amd-mainline/rocm-libraries/0001-miopen-asan-relocation.patch
 @@ -0,0 +1,30 @@
 +From 9457903ab1ebd1e00adcbe9a24882db41ae6c6c7 Mon Sep 17 00:00:00 2001
 +From: Mika Laitio <mika.laitio@amd.com>
@@ -65,11 +65,11 @@ index 0000000..d569b2c
 + if (POLICY CMP0074)
 +   cmake_policy(SET CMP0074 NEW)
 + endif()
-diff --git a/patches/amd-mainline/rocm-systems/0012-aqlprofile-asan-tests.patch b/patches/amd-mainline/rocm-systems/0012-aqlprofile-asan-tests.patch
+diff --git a/patches/amd-mainline/rocm-systems/0003-aqlprofile-asan-tests.patch b/patches/amd-mainline/rocm-systems/0003-aqlprofile-asan-tests.patch
 new file mode 100644
 index 0000000..6543ff6
 --- /dev/null
-+++ b/patches/amd-mainline/rocm-systems/0012-aqlprofile-asan-tests.patch
++++ b/patches/amd-mainline/rocm-systems/0003-aqlprofile-asan-tests.patch
 @@ -0,0 +1,30 @@
 +From 6aed673abc250cae67aa6705fc88de873e04662d Mon Sep 17 00:00:00 2001
 +From: Mika Laitio <mika.laitio@amd.com>
@@ -101,11 +101,11 @@ index 0000000..6543ff6
 + target_compile_definitions(testv2 PUBLIC AMD_INTERNAL_BUILD)
 + 
 + # Add a PRELOAD environment with libintercept
-diff --git a/patches/amd-mainline/rocm-systems/0013-roctracer-asan-tests.patch b/patches/amd-mainline/rocm-systems/0013-roctracer-asan-tests.patch
+diff --git a/patches/amd-mainline/rocm-systems/0004-roctracer-asan-tests.patch b/patches/amd-mainline/rocm-systems/0004-roctracer-asan-tests.patch
 new file mode 100644
 index 0000000..6683ab9
 --- /dev/null
-+++ b/patches/amd-mainline/rocm-systems/0013-roctracer-asan-tests.patch
++++ b/patches/amd-mainline/rocm-systems/0004-roctracer-asan-tests.patch
 @@ -0,0 +1,31 @@
 +From d075cafc4a1f88c80faa3592cc970867094a96d2 Mon Sep 17 00:00:00 2001
 +From: Mika Laitio <mika.laitio@amd.com>

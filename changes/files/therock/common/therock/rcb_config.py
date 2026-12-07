@@ -147,11 +147,6 @@ def main(sanitizer=None, rockbuilder_hash=None, rockbuilder_dirty=None):
     ]
     cmake_cmd.append("-DTHEROCK_VERBOSE=1")
     cmake_cmd.append("-DTHEROCK_ENABLE_ROCPROFSYS=0")
-    if not IS_WINDOWS:
-        # Passed through to the amd-llvm subproject by TheRock.
-        cmake_cmd.append(
-            "-Damd-llvm_CMAKE_ARGS=-DMLIR_ENABLE_BINDINGS_PYTHON=ON"
-        )
     if sanitizer is not None:
         sanitizer = sanitizer.strip().upper()
     if sanitizer in {"ASAN", "HOST_ASAN"}:
