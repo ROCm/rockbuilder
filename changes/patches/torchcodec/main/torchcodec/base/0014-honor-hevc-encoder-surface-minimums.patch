@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Sun, 06 Dec 2026 09:51:49 -0800
+Subject: [PATCH] torchcodec: Honor HEVC encoder surface minimums
+
+Small visible HEVC frames failed on gfx1201.
+
+Reason:
+- VAAPI reports profile-specific minimum coded
+  dimensions; the tested driver needs width 384.
+- Rounding visible dimensions to 64x16 alone
+  cannot meet that minimum for smaller images.
+
+Fix:
+- Query the active display's HEVC Main/Main10
+  surface attributes and respect its minimums.
+- Pad coded surfaces on the GPU and retain the
+  existing conformance-window visible crop.
+- Use the decoder's adopted context during
+  transcoding and release query configurations.
+- Preserve RGB/P010 samples and visible sizes;
+  no CPU pixel staging or image stretching.
+- Keep the existing AV1 alignment guard.
+
+Testing:
+- All 17 small visible-size regression cases pass
+  on gfx1201, including tensor roundtrips.
+- The broad isolated GPU run covers NV12/P010,
+  seeking, crops, geometry and direct transcoding.
+- FFmpeg 7 cleanup requires separate backports;
+  this patch does not fix that dependency leak.
+
+- Final gfx1201 regression: 523 passed, 19 skipped.
+  All executed tests pass; 22 iGPU cases excluded.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ src/torchcodec/_core/VaapiHipDeviceInterface.cpp | 49 +++++++++++++++++++++++-
+ 1 file changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+index 35f6b64..36487c6 100644
+--- a/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
++++ b/src/torchcodec/_core/VaapiHipDeviceInterface.cpp
+@@ -164,6 +164,49 @@ AVPixelFormat select_linear_format(AVCodecContext* codec, const AVPixelFormat* f
+   return ret;
+ }
+ 
++// Encoder minimums are profile-specific. A small visible HEVC image can use
++// a larger coded surface and the existing conformance-window crop.
++std::pair<int, int> hevc_minimum_dimensions(AVBufferRef* device, bool p010) {
++  auto* context = reinterpret_cast<AVHWDeviceContext*>(device->data);
++  auto* vaapi = static_cast<AVVAAPIDeviceContext*>(context->hwctx);
++  struct Config {
++    VADisplay display;
++    VAConfigID id = VA_INVALID_ID;
++    ~Config() {
++      if (id != VA_INVALID_ID) {
++        (void)vaDestroyConfig(display, id);
++      }
++    }
++  } config{vaapi->display};
++  VAConfigAttrib format{};
++  format.type = VAConfigAttribRTFormat;
++  format.value = p010 ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
++  VAStatus status = vaCreateConfig(config.display, p010 ? VAProfileHEVCMain10 : VAProfileHEVCMain,
++      VAEntrypointEncSlice, &format, 1, &config.id);
++  STD_TORCH_CHECK(status == VA_STATUS_SUCCESS, "Cannot query HEVC encoder configuration: ", vaErrorStr(status));
++  unsigned count = 0;
++  status = vaQuerySurfaceAttributes(config.display, config.id, nullptr, &count);
++  STD_TORCH_CHECK(status == VA_STATUS_SUCCESS, "Cannot query HEVC surface attributes: ", vaErrorStr(status));
++  std::vector<VASurfaceAttrib> attributes(count);
++  status = vaQuerySurfaceAttributes(config.display, config.id, attributes.data(), &count);
++  STD_TORCH_CHECK(status == VA_STATUS_SUCCESS, "Cannot read HEVC surface attributes: ", vaErrorStr(status));
++  int width = 1, height = 1;
++  for (unsigned i = 0; i < count; ++i) {
++    const auto& attribute = attributes[i];
++    if (attribute.value.type == VAGenericValueTypeInteger) {
++      if (attribute.type == VASurfaceAttribMinWidth) {
++        width = attribute.value.value.i;
++      } else if (attribute.type == VASurfaceAttribMinHeight) {
++        height = attribute.value.value.i;
++      }
++    }
++  }
++  STD_TORCH_CHECK(width > 0 && width <= INT_MAX - 63 && height > 0 && height <= INT_MAX - 15,
++                  "Invalid HEVC encoder minimum dimensions");
++  std::pair<int, int> ret{width, height};
++  return ret;
++}
++
+ struct ImportedObject {
+   hipExternalMemory_t memory = nullptr;
+   void* pointer = nullptr;
+@@ -507,8 +550,10 @@ void VaapiHipDeviceInterface::setup_hardware_frame_context_for_encoding(AVCodecC
+     STD_TORCH_CHECK(context->height <= INT_MAX - 15, "HEVC padded height exceeds supported range");
+     // Use explicit coded dimensions on old and new drivers. Encoder.cpp applies
+     // hevc_metadata to both extradata and packets to expose only the visible area.
+-    context->width = (context->width + 63) / 64 * 64;
+-    context->height = (context->height + 15) / 16 * 16;
++    auto [minimum_width, minimum_height] = hevc_minimum_dimensions(
++        context->hw_device_ctx, impl_->encoder_sw_format == AV_PIX_FMT_P010LE);
++    context->width = (std::max(context->width, minimum_width) + 63) / 64 * 64;
++    context->height = (std::max(context->height, minimum_height) + 15) / 16 * 16;
+   }
+   StableDeviceGuard guard(impl_->device_index);
+   UniqueAVBufferRef frames(av_hwframe_ctx_alloc(context->hw_device_ctx));
