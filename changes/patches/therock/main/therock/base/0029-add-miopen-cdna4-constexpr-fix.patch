@@ -9,13 +9,13 @@ Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
  ...n-cdna4-direct-wgrad-constexpr-limit.patch | 42 +++++++++++++++++++
  1 file changed, 42 insertions(+)
- create mode 100644 patches/amd-mainline/rocm-libraries/0004-fix-miopen-cdna4-direct-wgrad-constexpr-limit.patch
+ create mode 100644 patches/amd-mainline/rocm-libraries/0007-fix-miopen-cdna4-direct-wgrad-constexpr-limit.patch
 
-diff --git a/patches/amd-mainline/rocm-libraries/0004-fix-miopen-cdna4-direct-wgrad-constexpr-limit.patch b/patches/amd-mainline/rocm-libraries/0004-fix-miopen-cdna4-direct-wgrad-constexpr-limit.patch
+diff --git a/patches/amd-mainline/rocm-libraries/0007-fix-miopen-cdna4-direct-wgrad-constexpr-limit.patch b/patches/amd-mainline/rocm-libraries/0007-fix-miopen-cdna4-direct-wgrad-constexpr-limit.patch
 new file mode 100644
 index 0000000..630cedd
 --- /dev/null
-+++ b/patches/amd-mainline/rocm-libraries/0004-fix-miopen-cdna4-direct-wgrad-constexpr-limit.patch
++++ b/patches/amd-mainline/rocm-libraries/0007-fix-miopen-cdna4-direct-wgrad-constexpr-limit.patch
 @@ -0,0 +1,42 @@
 +From 7b8ba4040fbaf5a900cd4c49720e34b5abd41970 Mon Sep 17 00:00:00 2001
 +From: Mika Laitio <mika.laitio@amd.com>

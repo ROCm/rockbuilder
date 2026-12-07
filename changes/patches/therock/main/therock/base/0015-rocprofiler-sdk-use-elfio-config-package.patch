@@ -7,15 +7,15 @@ Require the bundled ELFIO CMake config when rocprofiler-sdk uses the ELFIO packa
 
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
- .../0014-rocprofiler-sdk-elfio-config.patch   | 28 +++++++++++++++++++
+ .../0008-rocprofiler-sdk-elfio-config.patch   | 28 +++++++++++++++++++
  1 file changed, 28 insertions(+)
- create mode 100644 patches/amd-mainline/rocm-systems/0014-rocprofiler-sdk-elfio-config.patch
+ create mode 100644 patches/amd-mainline/rocm-systems/0008-rocprofiler-sdk-elfio-config.patch
 
-diff --git a/patches/amd-mainline/rocm-systems/0014-rocprofiler-sdk-elfio-config.patch b/patches/amd-mainline/rocm-systems/0014-rocprofiler-sdk-elfio-config.patch
+diff --git a/patches/amd-mainline/rocm-systems/0008-rocprofiler-sdk-elfio-config.patch b/patches/amd-mainline/rocm-systems/0008-rocprofiler-sdk-elfio-config.patch
 new file mode 100644
 index 0000000..0ced94d
 --- /dev/null
-+++ b/patches/amd-mainline/rocm-systems/0014-rocprofiler-sdk-elfio-config.patch
++++ b/patches/amd-mainline/rocm-systems/0008-rocprofiler-sdk-elfio-config.patch
 @@ -0,0 +1,28 @@
 +From a91486dc0d9a8b5ceb2299e6f8bdb7d91123b060 Mon Sep 17 00:00:00 2001
 +From: Mika Laitio <mika.laitio@amd.com>

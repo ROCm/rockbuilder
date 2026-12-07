@@ -4,10 +4,68 @@ Date: Tue, 1 Dec 2026 13:35:11 -0800
 Subject: [PATCH] Package MLIR Python development files for FlyDSL
 
 Export MLIR aggregate object files and Python package files with the SDK development artifact.
----
- compiler/artifact-amd-llvm.toml | 7 +++----
- 1 file changed, 3 insertions(+), 4 deletions(-)
 
+Rockbuilder forced MLIR Python bindings ON through
+an amd-llvm override instead of an SDK default.
+
+Reason:
+- FlyDSL needs the SDK MLIR Python development files.
+- An unconditional caller override prevents normal
+  CMake cache configuration from disabling bindings.
+
+Fix:
+- Declare MLIR_ENABLE_BINDINGS_PYTHON as a public
+  compiler cache option, default ON for non-Windows
+  hosts and OFF for Windows as before.
+- Forward the option into the amd-llvm subproject.
+- Preserve explicit OFF and existing cache values.
+- Keep amd-llvm_CMAKE_ARGS as the final override.
+- Existing build trees may retain the old forced
+  ON compiler override. Clear that legacy entry
+  once with -Uamd-llvm_CMAKE_ARGS if switching
+  control to the new top-level cache option.
+- Keep SDK development-file packaging in this patch.
+
+Testing:
+- All three complete outer patch series apply cleanly.
+- Isolated CMake default/ON/OFF/cache-toggle tests
+  cover forwarding and compiler-specific overrides.
+- Windows defaults OFF and accepts explicit ON.
+- No compiler rebuild or runtime change performed.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ compiler/CMakeLists.txt         | 6 ++++++
+ compiler/artifact-amd-llvm.toml | 7 +++----
+ 2 files changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/compiler/CMakeLists.txt b/compiler/CMakeLists.txt
+index 7f1427d..beeb27c 100644
+--- a/compiler/CMakeLists.txt
++++ b/compiler/CMakeLists.txt
+@@ -2,6 +2,11 @@
+ # SPDX-License-Identifier: MIT
+ 
+ if(THEROCK_ENABLE_COMPILER)
++  option(MLIR_ENABLE_BINDINGS_PYTHON
++    "Build MLIR Python bindings in the SDK"
++    ${THEROCK_CONDITION_IS_NON_WINDOWS}
++  )
++
+   if(NOT DEFINED THEROCK_BUILD_COMGR_TESTS)
+     set(THEROCK_BUILD_COMGR_TESTS ${THEROCK_BUILD_TESTING})
+   endif()
+@@ -95,6 +100,7 @@ if(THEROCK_ENABLE_COMPILER)
+ 
+       # Features
+       -DLLVM_INCLUDE_TESTS=${THEROCK_ENABLE_LLVM_TESTS}
++      -DMLIR_ENABLE_BINDINGS_PYTHON=${MLIR_ENABLE_BINDINGS_PYTHON}
+       -DTHEROCK_BUILD_COMGR_TESTS=${THEROCK_BUILD_COMGR_TESTS}
+       -DUSE_NEW_HOSTCALL_IMPL=${THEROCK_USE_NEW_HOSTCALL_IMPL}
+       -DLLVM_ENABLE_ZLIB=FORCE_ON
 diff --git a/compiler/artifact-amd-llvm.toml b/compiler/artifact-amd-llvm.toml
 index c74d02a..dea3274 100644
 --- a/compiler/artifact-amd-llvm.toml
@@ -32,5 +90,3 @@ index c74d02a..dea3274 100644
  ]
  exclude = [
    "lib/llvm/lib/clang/**",
--- 
-2.43.0

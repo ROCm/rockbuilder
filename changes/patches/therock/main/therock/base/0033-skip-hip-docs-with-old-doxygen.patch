@@ -30,15 +30,15 @@ After AUTOLINK_SUPPORT=NO:
 
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
- .../0016-skip-hip-docs-with-old-doxygen.patch | 60 +++++++++++++++++++
+ .../0012-skip-hip-docs-with-old-doxygen.patch | 60 +++++++++++++++++++
  1 file changed, 60 insertions(+)
- create mode 100644 patches/amd-mainline/rocm-systems/0016-skip-hip-docs-with-old-doxygen.patch
+ create mode 100644 patches/amd-mainline/rocm-systems/0012-skip-hip-docs-with-old-doxygen.patch
 
-diff --git a/patches/amd-mainline/rocm-systems/0016-skip-hip-docs-with-old-doxygen.patch b/patches/amd-mainline/rocm-systems/0016-skip-hip-docs-with-old-doxygen.patch
+diff --git a/patches/amd-mainline/rocm-systems/0012-skip-hip-docs-with-old-doxygen.patch b/patches/amd-mainline/rocm-systems/0012-skip-hip-docs-with-old-doxygen.patch
 new file mode 100644
 index 0000000..bc7f90b
 --- /dev/null
-+++ b/patches/amd-mainline/rocm-systems/0016-skip-hip-docs-with-old-doxygen.patch
++++ b/patches/amd-mainline/rocm-systems/0012-skip-hip-docs-with-old-doxygen.patch
 @@ -0,0 +1,60 @@
 +From f959fd52bd89d319588d0f985b1523bd18ee60d6 Mon Sep 17 00:00:00 2001
 +From: Mika Laitio <mika.laitio@amd.com>
