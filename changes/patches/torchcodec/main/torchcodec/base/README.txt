@@ -271,3 +271,14 @@ both backends and the matching HIP architecture flags as in the saved build scri
   tensor encoding and direct transcoding retain their visible dimensions.
   AV1 alignment guard remains unchanged. GPU small-size regression passes.
 
+0015-make-amd-video-tests-portable.patch
+  Match input/output raw-video colour tags to avoid FFmpeg reference conversion.
+  Skip x265-generated 10-bit fixtures when the CLI is 8-bit-only; include a
+  repository Main10 HDR reference independent of that CLI capability.
+  Use valid AV1 sizes and GPU architecture checks rather than fixed ordinals.
+  Full gfx1201 isolated validation: 523 passed, 19 explicit skips, 22 iGPU
+  deselected. 80 repeated encode sessions keep FD count fixed at 8.
+  FD cleanup requires independent upstream FFmpeg 7.1.5 backports under
+  changes/patches/ffmpeg/7.1/ffmpeg/base; 0014/0015 do not fix FFmpeg itself.
+  Evidence and exact patch snapshots: torchcodec_tests/res_nicki_2.
+  Installed distro/SDK/.venv are unchanged; this is isolated validation.
