@@ -1,0 +1,102 @@
+From 3d5cb289506c4fb45c7e3343fb2094ba3f520529 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 22:06:35 -0800
+Subject: [PATCH] Skip HIP API docs with old Doxygen in TheRock
+
+Ubuntu 24.04 supplies Doxygen 1.9.8. With
+autolinking enabled, it fails on an unresolved
+link to 'end' in hiprtc.h. Setting
+AUTOLINK_SUPPORT=NO fixes that first error, but
+then Doxygen fails on sync.txt, where the
+document has ### sections directly under a #
+section, without intervening ## sections.
+WARN_AS_ERROR=YES makes both warnings fatal.
+
+Add a rocm-systems patch that requires Doxygen
+1.12 for the HIP documentation target. Older
+versions skip the target; HIP still builds.
+
+Errors from the failed builds (wrapped):
+
+  hiprtc.h:86: error: explicit link request to
+  'end' could not be resolved (warning treated
+  as error, aborting now)
+
+After AUTOLINK_SUPPORT=NO:
+
+  sync.txt:25: error: Unexpected subsubsection
+  command found inside section! (warning treated
+  as error, aborting now)
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ .../0012-skip-hip-docs-with-old-doxygen.patch | 60 +++++++++++++++++++
+ 1 file changed, 60 insertions(+)
+ create mode 100644 patches/amd-mainline/rocm-systems/0012-skip-hip-docs-with-old-doxygen.patch
+
+diff --git a/patches/amd-mainline/rocm-systems/0012-skip-hip-docs-with-old-doxygen.patch b/patches/amd-mainline/rocm-systems/0012-skip-hip-docs-with-old-doxygen.patch
+new file mode 100644
+index 0000000..bc7f90b
+--- /dev/null
++++ b/patches/amd-mainline/rocm-systems/0012-skip-hip-docs-with-old-doxygen.patch
+@@ -0,0 +1,60 @@
++From f959fd52bd89d319588d0f985b1523bd18ee60d6 Mon Sep 17 00:00:00 2001
++From: Mika Laitio <mika.laitio@amd.com>
++Date: Wed, 2 Dec 2026 22:06:05 -0800
++Subject: [PATCH] Skip HIP API docs with Doxygen older than 1.12
++
++Ubuntu 24.04 supplies Doxygen 1.9.8. With
++autolinking enabled, it fails on an unresolved
++link to 'end' in hiprtc.h. Setting
++AUTOLINK_SUPPORT=NO fixes that first error, but
++then Doxygen fails on sync.txt, where the
++document has ### sections directly under a #
++section, without intervening ## sections.
++WARN_AS_ERROR=YES makes both warnings fatal.
++
++Require Doxygen 1.12 for the HIP documentation
++target. Older versions skip the target; HIP still
++builds without its API documentation.
++
++Errors from the failed builds (wrapped):
++
++  hiprtc.h:86: error: explicit link request to
++  'end' could not be resolved (warning treated
++  as error, aborting now)
++
++After AUTOLINK_SUPPORT=NO:
++
++  sync.txt:25: error: Unexpected subsubsection
++  command found inside section! (warning treated
++  as error, aborting now)
++
++Signed-off-by: Mika Laitio <mika.laitio@amd.com>
++---
++ projects/clr/hipamd/CMakeLists.txt | 7 ++++---
++ 1 file changed, 4 insertions(+), 3 deletions(-)
++
++diff --git a/projects/clr/hipamd/CMakeLists.txt b/projects/clr/hipamd/CMakeLists.txt
++index d775db7254..2ff616b2dd 100755
++--- a/projects/clr/hipamd/CMakeLists.txt
+++++ b/projects/clr/hipamd/CMakeLists.txt
++@@ -332,8 +332,9 @@ if(HIP_RUNTIME STREQUAL "rocclr")
++    add_subdirectory(src)
++ endif()
++ 
++-# Build doxygen documentation
++-find_package(Doxygen 1.9.1 QUIET COMPONENTS doxygen)
+++# Doxygen before 1.12 misparses links and headings in HIP API docs.
+++# Skip docs with older versions because warnings are treated as errors.
+++find_package(Doxygen 1.12 QUIET COMPONENTS doxygen)
++ if(DOXYGEN_FOUND)
++     set(HIP_DOXYGEN_CONFIG "")
++     if(EXISTS "${HIP_COMMON_DIR}/docs/doxygen-input/doxy.cfg")
++@@ -374,7 +375,7 @@ if(DOXYGEN_FOUND)
++ else()
++     message(
++         STATUS
++-        "Doxygen 1.9.1 or newer not found; skipping HIP API documentation"
+++        "Doxygen 1.12 or newer not found; skipping HIP API documentation"
++     )
++ endif()
++ 

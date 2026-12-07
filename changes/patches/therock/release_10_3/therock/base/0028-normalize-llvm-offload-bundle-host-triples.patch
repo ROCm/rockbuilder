@@ -1,0 +1,85 @@
+From 807e86ab93c330fe07e55d72d2c713ea086b3d53 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 18:41:52 -0800
+Subject: [PATCH] Rebase LLVM offload host triple normalization for TheRock
+ main
+
+Keep the Mageia host triple regression fix on the LLVM revision pinned by current TheRock main.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ ...ormalize-offload-bundle-host-triples.patch | 62 +++++++++++++++++++
+ 1 file changed, 62 insertions(+)
+ create mode 100644 patches/amd-mainline/llvm-project/0001-normalize-offload-bundle-host-triples.patch
+
+diff --git a/patches/amd-mainline/llvm-project/0001-normalize-offload-bundle-host-triples.patch b/patches/amd-mainline/llvm-project/0001-normalize-offload-bundle-host-triples.patch
+new file mode 100644
+index 0000000..f947839
+--- /dev/null
++++ b/patches/amd-mainline/llvm-project/0001-normalize-offload-bundle-host-triples.patch
+@@ -0,0 +1,62 @@
++From ba230466b1824fb9099412b007594cce6e172b34 Mon Sep 17 00:00:00 2001
++From: Mika Laitio <mika.laitio@amd.com>
++Date: Wed, 2 Dec 2026 18:34:08 -0800
++Subject: [PATCH] Normalize offload bundle host triples
++
++Represent three-component host triples with four
++components in clang-linker-wrapper's offload bundle.
++Keep the compiler target unchanged so Mageia GCC
++headers and runtime libraries still resolve.
++
++Rebase the fix and its regression test on current
++amd-llvm main.
++
++Signed-off-by: Mika Laitio <mika.laitio@amd.com>
++---
++ .../linker-wrapper-host-triple.c               | 18 ++++++++++++++++++
++ .../ClangLinkerWrapper.cpp                     |  7 +++++--
++ 2 files changed, 23 insertions(+), 2 deletions(-)
++ create mode 100644 clang/test/OffloadTools/clang-linker-wrapper/linker-wrapper-host-triple.c
++
++diff --git a/clang/test/OffloadTools/clang-linker-wrapper/linker-wrapper-host-triple.c b/clang/test/OffloadTools/clang-linker-wrapper/linker-wrapper-host-triple.c
++new file mode 100644
++index 0000000..decb2bb
++--- /dev/null
+++++ b/clang/test/OffloadTools/clang-linker-wrapper/linker-wrapper-host-triple.c
++@@ -0,0 +1,18 @@
+++// REQUIRES: x86-registered-target
+++
+++// RUN: %clang -cc1 %s -triple x86_64-unknown-linux-gnu \
+++// RUN:   -emit-obj -o %t.elf.o
+++// RUN: llvm-offload-binary -o %t.out \
+++// RUN:   --image=file=%t.elf.o,kind=hip,triple=amdgcn-amd-amdhsa,arch=gfx90a
+++// RUN: %clang -cc1 %s -triple x86_64-unknown-linux-gnu \
+++// RUN:   -emit-obj -o %t.o -fembed-offload-object=%t.out
+++// RUN: clang-linker-wrapper --host-triple=x86_64-mageia-linux \
+++// RUN:   --wrapper-verbose --save-temps --dry-run \
+++// RUN:   --linker-path=/usr/bin/ld %t.o -o a.out 2>&1 \
+++// RUN:   | FileCheck %s
+++
+++// CHECK: clang-offload-bundler
+++// CHECK-SAME: -targets=host-x86_64-mageia-linux-unknown,
+++// CHECK-SAME: hip-amdgcn-amd-amdhsa--gfx90a
+++
+++int main() { return 0; }
++diff --git a/clang/tools/clang-linker-wrapper/ClangLinkerWrapper.cpp b/clang/tools/clang-linker-wrapper/ClangLinkerWrapper.cpp
++index e869549..622be3d 100644
++--- a/clang/tools/clang-linker-wrapper/ClangLinkerWrapper.cpp
+++++ b/clang/tools/clang-linker-wrapper/ClangLinkerWrapper.cpp
++@@ -462,8 +462,11 @@ fatbinary(ArrayRef<std::tuple<StringRef, StringRef, StringRef>> InputFiles,
++ 
++   llvm::Triple HostTriple(
++       Args.getLastArgValue(OPT_host_triple_EQ, sys::getDefaultTargetTriple()));
++-  SmallVector<StringRef> Targets = {
++-      Saver.save("-targets=host-" + HostTriple.normalize())};
+++  // Normalize only the bundle's host target. Changing the compiler target
+++  // would break GCC header and runtime lookup on three-component triples.
+++  SmallVector<StringRef> Targets = {Saver.save(
+++      "-targets=host-" +
+++      HostTriple.normalize(llvm::Triple::CanonicalForm::FOUR_IDENT))};
++   for (const auto &[File, TripleRef, Arch] : InputFiles) {
++     std::string NormalizedTriple =
++         clang::normalizeForBundler(Triple(TripleRef), Arch);
+-- 
+2.43.0
+

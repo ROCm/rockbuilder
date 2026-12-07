@@ -1,0 +1,77 @@
+From a0ad37e9a9dda70c0febab3a242e77fa99f756be Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 2 Dec 2026 10:17:12 -0800
+Subject: [PATCH] Add rocprofiler SQLite header fix
+
+On Linux distributions without sqlite-devel, rocprofiler-sdk
+can fail to find sqlite3.h. Commit 27674006c1 removed the
+SQLite link dependency to avoid Python SQLite symbol
+collisions, but lost the transitive include directory.
+The 10.0 patch introduced rocprofiler-sdk-sqlite3-nolink,
+copying compile requirements from rocprofiler-sdk-sqlite3
+and supplying TheRock's bundled sqlite3.h without linking
+SQLite into the Python module.
+
+TheRock 10.2 already contains that functional fix. Retain
+the patch entry with an explanatory source comment so the
+required no-link header propagation remains visible in the
+10.2 patch series.
+
+The original 10.0 nested fix was prepared with Codex GPT-5.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ ...ix-bundled-sqlite-header-propagation.patch | 41 +++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+ create mode 100644 patches/amd-mainline/rocm-systems/0009-fix-bundled-sqlite-header-propagation.patch
+
+diff --git a/patches/amd-mainline/rocm-systems/0009-fix-bundled-sqlite-header-propagation.patch b/patches/amd-mainline/rocm-systems/0009-fix-bundled-sqlite-header-propagation.patch
+new file mode 100644
+index 0000000..ed2fe36
+--- /dev/null
++++ b/patches/amd-mainline/rocm-systems/0009-fix-bundled-sqlite-header-propagation.patch
+@@ -0,0 +1,41 @@
++From fdb906d5f19daa088f65a84fffda05aaee240870 Mon Sep 17 00:00:00 2001
++From: Mika Laitio <mika.laitio@amd.com>
++Date: Wed, 2 Dec 2026 10:17:03 -0800
++Subject: [PATCH] Fix bundled SQLite header propagation
++
++TheRock 10.2 already has the no-link interface and
++compile-requirement propagation introduced by the
++10.0 patch. Retain this patch slot to document the
++required behavior at the 10.2 source revision.
++
++Without the bundled include directory, builds on Linux
++distributions without sqlite-devel fail because sqlite3.h
++is missing. Commit 27674006c1 removed the SQLite link
++dependency to avoid Python SQLite symbol collisions, but
++also removed its transitive include directory. The
++rocprofiler-sdk-sqlite3-nolink interface copies compile
++requirements from rocprofiler-sdk-sqlite3, including the
++TheRock bundled sqlite3.h, without linking SQLite into the
++Python module.
++
++Signed-off-by: Mika Laitio <mika.laitio@amd.com>
++---
++ projects/rocprofiler-sdk/external/CMakeLists.txt | 2 ++
++ 1 file changed, 2 insertions(+)
++
++diff --git a/projects/rocprofiler-sdk/external/CMakeLists.txt b/projects/rocprofiler-sdk/external/CMakeLists.txt
++index b28ce49bed..2d0915a90f 100644
++--- a/projects/rocprofiler-sdk/external/CMakeLists.txt
+++++ b/projects/rocprofiler-sdk/external/CMakeLists.txt
++@@ -317,6 +317,8 @@ else()
++     endif()
++ endif()
++ 
+++# TheRock's bundled SQLite headers must reach the Python module without
+++# linking SQLite symbols into that module. Keep the no-link interface here.
++ rocprofiler_config_nolink_target(rocprofiler-sdk-sqlite3-nolink
++                                  rocprofiler-sdk::rocprofiler-sdk-sqlite3)
++ 
++-- 
++2.43.0
++
+-- 
+2.43.0
+
