@@ -263,3 +263,11 @@ both backends and the matching HIP architecture flags as in the saved build scri
   Tests and benchmarks use the installed Mesa25.2.8/FFmpeg6.1.1 stack. Preserve
   exact reproduction, baseline/current wheels, inputs and outputs in res_11.
   Patch0011 remains experimental and excluded. No nightly runtime validation.
+
+0014-honor-hevc-encoder-surface-minimums.patch
+  Query HEVC Main/Main10 minimum coded dimensions from the active VAAPI
+  display. Extend the existing GPU padding/conformance crop for small visible
+  sizes below driver minima (gfx1201 requires coded width 384). NV12/P010
+  tensor encoding and direct transcoding retain their visible dimensions.
+  AV1 alignment guard remains unchanged. GPU small-size regression passes.
+
