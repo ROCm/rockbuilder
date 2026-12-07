@@ -1,0 +1,286 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Sun, 06 Dec 2026 09:51:49 -0800
+Subject: [PATCH] torchcodec: Make AMD video tests portable
+
+Reference fixtures were invalid on some FFmpeg builds.
+
+Reason:
+- Untagged raw input can be colour-converted
+  when only output colour tags are specified.
+- Some x265 installations accept only 8-bit input
+  and silently replace requested 10-bit output.
+- Old AV1 tests assumed GPU ordinals identified
+  MI210/W7900 and used undersized coded images.
+
+Fix:
+- Match input/output raw colour tags, preserving
+  exact 8/10-bit lossless reference samples.
+- Tag HDR input before encoding and skip x265
+  fixtures when true10-bit encoding is absent.
+- Add a checked-in 10-bit HDR transcode reference
+  independent of local x265 capabilities.
+- Use valid AV1 dimensions and architecture
+  checks instead of assuming cuda:1 means MI210.
+- Preserve quality, timing and lifetime checks.
+
+Testing:
+- All four strong reduction tests now pass with
+  the original installed GPU implementation.
+- Isolated full GPU regression and source syntax
+  checks cover these corrected fixtures.
+- Unsupported iGPU kernels remain excluded;
+  no unsupported hardware is reported as passing.
+
+- Final gfx1201 regression: 523 passed, 19 skipped.
+  All executed tests pass; 22 iGPU cases excluded.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ test/test_hdr_tensor_ops.py               |  4 +++-
+ test/test_vaapi_hip_encoding.py           | 13 +++++++------
+ test/test_vaapi_hip_formats.py            | 26 ++++++++++++++++++++++++--
+ test/test_vaapi_hip_p010_encoding.py      |  4 ++--
+ test/test_vaapi_hip_transcode.py          | 10 +++++-----
+ test/test_vaapi_hip_transcode_geometry.py | 12 ++++++++----
+ test/test_vaapi_hip_yuv_reduction.py      |  3 ++-
+ test/utils.py                             | 10 ++++++++++
+ 8 files changed, 61 insertions(+), 21 deletions(-)
+
+diff --git a/test/test_hdr_tensor_ops.py b/test/test_hdr_tensor_ops.py
+index 4a1ef4a..4979e2e 100644
+--- a/test/test_hdr_tensor_ops.py
++++ b/test/test_hdr_tensor_ops.py
+@@ -139,7 +139,9 @@ def test_explicit_hdr_to_sdr_encoding(tmp_path, monkeypatch, device, transfer):
+     from .test_vaapi_hip_formats import probe
+     import subprocess
+     source, destination = tmp_path / "hdr.mp4", tmp_path / "sdr.mp4"
+-    command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=192x128:rate=24",
++    command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
++                   f"testsrc2=size=192x128:rate=24,setparams=colorspace=bt2020nc:color_primaries=bt2020:"
++               f"color_trc={transfer}:range=limited",
+                "-frames:v", "12", "-pix_fmt", "yuv420p10le", "-c:v", "libx265",
+                "-x265-params", "log-level=error:pools=1:frame-threads=1:repeat-headers=1",
+                "-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", transfer,
+diff --git a/test/test_vaapi_hip_encoding.py b/test/test_vaapi_hip_encoding.py
+index 79218e6..1d3f369 100644
+--- a/test/test_vaapi_hip_encoding.py
++++ b/test/test_vaapi_hip_encoding.py
+@@ -122,13 +122,13 @@ def test_encoder_fd_cleanup():
+ 
+ def test_av1_capability():
+     source = frames(8)
+-    if torch.cuda.get_device_properties(DEVICE).gcnArchName.startswith("gfx1100"):
++    if torch.cuda.get_device_properties(DEVICE).gcnArchName.startswith("gfx90a"):
++        with pytest.raises(RuntimeError):
++            VideoEncoder(source, frame_rate=24).to_tensor("matroska", codec="av1_vaapi")
++    else:
+         encoded = VideoEncoder(source, frame_rate=24).to_tensor(
+             "matroska", codec="av1_vaapi", extra_options={"qp": "18"})
+         assert_roundtrip(encoded, source)
+-    else:
+-        with pytest.raises(RuntimeError):
+-            VideoEncoder(source, frame_rate=24).to_tensor("matroska", codec="av1_vaapi")
+ 
+ 
+ @pytest.mark.parametrize("width,height", [(160, 192), (192, 162), (194, 194)])
+@@ -149,9 +149,10 @@ def test_h264_partial_coding_units_roundtrip(width, height):
+ 
+ @pytest.mark.parametrize("codec", ["hevc_vaapi", "av1_vaapi"])
+ def test_aligned_non_square_roundtrip(codec):
+-    if codec == "av1_vaapi" and DEVICE == "cuda:1":
++    no_av1 = torch.cuda.get_device_properties(DEVICE).gcnArchName.startswith("gfx90a")
++    if codec == "av1_vaapi" and no_av1:
+         pytest.skip("MI210 VAAPI driver does not expose AV1 encoding")
+-    source = frames(4, 160, 192)
++    source = frames(4, 160, 384)
+     encoded = VideoEncoder(source, frame_rate=24).to_tensor(
+         "matroska", codec=codec, extra_options={"qp": "18"})
+     assert_roundtrip(encoded, source)
+diff --git a/test/test_vaapi_hip_formats.py b/test/test_vaapi_hip_formats.py
+index 6ef0826..8adf74e 100644
+--- a/test/test_vaapi_hip_formats.py
++++ b/test/test_vaapi_hip_formats.py
+@@ -16,6 +16,7 @@ from torchcodec.decoders import VideoDecoder, set_cuda_backend
+ from torchcodec.transforms import Resize
+ from torchcodec.encoders import transcode_video
+ from .test_vaapi import make_decoder
++from .utils import ffmpeg_encoder_supports_pixel_format
+ 
+ pytestmark = pytest.mark.skipif(not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test")
+ DEVICE = os.environ.get("TORCHCODEC_HIP_TEST_DEVICE", "cuda:0")
+@@ -42,7 +43,10 @@ def clips(tmp_path_factory):
+             raw, video = directory / (stem + ".yuv"), directory / (stem + ".webm")
+             raw.write_bytes(b"".join(p.to(torch.uint16).numpy().tobytes() for frame in planes for p in frame))
+             command = ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "yuv420p10le",
+-                       "-video_size", f"{width}x{height}", "-framerate", "24", "-i", str(raw),
++                       "-video_size", f"{width}x{height}", "-framerate", "24",
++                       "-color_range", "pc" if full else "tv", "-colorspace", matrix,
++                       "-color_trc", "bt709", "-color_primaries", "bt2020" if matrix == "bt2020nc" else "bt709",
++                       "-i", str(raw),
+                        "-c:v", "libvpx-vp9", "-profile:v", "2", "-lossless", "1", "-cpu-used", "8",
+                        "-threads", "2", "-color_range", "pc" if full else "tv", "-colorspace", matrix,
+                        "-color_trc", "bt709", "-color_primaries", "bt2020" if matrix == "bt2020nc" else "bt709",
+@@ -144,6 +148,8 @@ def test_p010_stream_lifetime_and_fds(clips):
+ 
+ @pytest.fixture(scope="module")
+ def hdr_clips(tmp_path_factory):
++    if not ffmpeg_encoder_supports_pixel_format("libx265", "yuv420p10le"):
++        pytest.skip("FFmpeg libx265 cannot generate the required 10-bit HDR fixture")
+     directory = tmp_path_factory.mktemp("hdr-preservation")
+     result = {}
+     for transfer in ["bt709", "smpte2084", "arib-std-b67"]:
+@@ -152,7 +158,9 @@ def hdr_clips(tmp_path_factory):
+         if transfer == "smpte2084":
+             options += ":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)"
+             options += ":max-cll=1000,400"
+-        command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=192x128:rate=24",
++        command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
++                   f"testsrc2=size=384x128:rate=24,setparams=colorspace=bt2020nc:color_primaries=bt2020:"
++                   f"color_trc={transfer}:range=limited",
+                    "-frames:v", "12", "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-x265-params", options,
+                    "-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", transfer,
+                    "-color_range", "tv", str(path)]
+@@ -251,3 +259,17 @@ def test_ten_bit_av1_sdr(hdr_clips, tmp_path):
+     for expected, actual in zip(raw_planes(source), raw_planes(destination)):
+         mse = ((expected - actual) ** 2).mean().item()
+         assert mse == 0 or 10 * __import__("math").log10(1023 ** 2 / mse) > 32
++
++
++def test_repository_hdr_reference_transcode(tmp_path):
++    # A checked-in Main10 input also covers systems with an 8-bit-only x265 CLI.
++    source = Path(__file__).parent / "resources/testsrc2_hdr.mp4"
++    destination = tmp_path / "reference-hdr.mkv"
++    original = probe(source)
++    result = transcode_video(source, destination, device=DEVICE, codec="hevc_vaapi", size=(1080, 1920))
++    encoded = probe(destination)
++    assert result.num_frames == len(original["frames"]) == len(encoded["frames"])
++    for key in ["color_space", "color_transfer", "color_primaries", "color_range", "pix_fmt"]:
++        assert encoded["streams"][0][key] == original["streams"][0][key]
++    assert encoded["streams"][0]["profile"] == "Main 10"
++    assert (encoded["streams"][0]["width"], encoded["streams"][0]["height"]) == (1920, 1080)
+diff --git a/test/test_vaapi_hip_p010_encoding.py b/test/test_vaapi_hip_p010_encoding.py
+index 308cc44..f62b9a8 100644
+--- a/test/test_vaapi_hip_p010_encoding.py
++++ b/test/test_vaapi_hip_p010_encoding.py
+@@ -92,11 +92,11 @@ def test_av1_ten_bit(tmp_path):
+     if "MI210" in torch.cuda.get_device_name(DEVICE):
+         pytest.skip("MI210 does not expose AV1 hardware encoding")
+     path = tmp_path / "av1.mkv"
+-    VideoEncoder(frames(width=256), frame_rate=24).to_file(
++    VideoEncoder(frames(width=384), frame_rate=24).to_file(
+         path, codec="av1_vaapi", pixel_format="p010le", extra_options={"qp": "12"})
+     stream = probe(path)["streams"][0]
+     assert stream["codec_name"] == "av1" and stream["pix_fmt"] == "yuv420p10le"
+-    assert stream["width"] == 256 and stream["height"] == 128
++    assert stream["width"] == 384 and stream["height"] == 128
+ 
+ 
+ def test_streaming_noncontiguous_current_stream_and_lifetime(tmp_path):
+diff --git a/test/test_vaapi_hip_transcode.py b/test/test_vaapi_hip_transcode.py
+index 2f2bacd..0278f0c 100644
+--- a/test/test_vaapi_hip_transcode.py
++++ b/test/test_vaapi_hip_transcode.py
+@@ -26,7 +26,7 @@ ROOT = Path(__file__).parents[1]
+ def clips(tmp_path_factory):
+     directory = tmp_path_factory.mktemp("transcode-inputs")
+     paths = {}
+-    for width, height in [(128, 128), (129, 128), (128, 129), (129, 129), (256, 256), (16, 17)]:
++    for width, height in [(128, 128), (129, 128), (128, 129), (129, 129), (256, 256), (16, 17), (384, 128)]:
+         path = directory / f"source-{width}x{height}.webm"
+         subprocess.run(["ffmpeg", "-v", "error", "-n", "-f", "lavfi", "-i",
+             f"testsrc=size={width}x{height}:rate=24,format=yuv420p", "-frames:v", "12", "-c:v", "libvpx-vp9",
+@@ -176,13 +176,13 @@ def test_callback_and_fd_cleanup(clips, tmp_path):
+ 
+ def test_av1_capability(clips, tmp_path):
+     destination = tmp_path / "av1.mkv"
+-    if DEVICE == "cuda:0":
+-        result = transcode_video(clips[128, 128], destination, device=DEVICE, codec="av1_vaapi")
++    if not torch.cuda.get_device_properties(DEVICE).gcnArchName.startswith("gfx90a"):
++        result = transcode_video(clips[384, 128], destination, device=DEVICE, codec="av1_vaapi")
+         assert result.forwarded_frames == 12
+-        assert_output(clips[128, 128], destination)
++        assert_output(clips[384, 128], destination)
+     else:
+         with pytest.raises(RuntimeError):
+-            transcode_video(clips[128, 128], destination, device=DEVICE, codec="av1_vaapi")
++            transcode_video(clips[384, 128], destination, device=DEVICE, codec="av1_vaapi")
+         assert not destination.exists()
+ 
+ 
+diff --git a/test/test_vaapi_hip_transcode_geometry.py b/test/test_vaapi_hip_transcode_geometry.py
+index 1afedf2..7978142 100644
+--- a/test/test_vaapi_hip_transcode_geometry.py
++++ b/test/test_vaapi_hip_transcode_geometry.py
+@@ -15,6 +15,8 @@ from torchcodec.encoders import transcode_video
+ from torchcodec.transforms import Crop, Resize, ResizeAspect, Rotate
+ from .test_vaapi_hip_formats import clips, hdr_clips  # noqa: F401
+ 
++from .utils import ffmpeg_encoder_supports_pixel_format
++
+ pytestmark = pytest.mark.skipif(not os.environ.get("TORCHCODEC_TEST_VAAPI_HIP"), reason="Opt-in HIP hardware test")
+ DEVICE = os.environ.get("TORCHCODEC_HIP_TEST_DEVICE", "cuda:0")
+ 
+@@ -148,6 +150,8 @@ def test_failed_geometry_removes_only_new_output(clips, tmp_path):
+ @pytest.mark.parametrize("depth", [8, 10])
+ @pytest.mark.parametrize("angle", [90, 180, 270])
+ def test_explicit_center_siting_retained(clips, tmp_path, depth, angle):
++    if depth == 10 and not ffmpeg_encoder_supports_pixel_format("libx265", "yuv420p10le"):
++        pytest.skip("FFmpeg libx265 cannot generate the required 10-bit center-siting fixture")
+     source, _ = clips(256, 256, colour=True)
+     tagged = tmp_path / "center.mp4"
+     codec = "libx264" if depth == 8 else "libx265"
+@@ -227,14 +231,14 @@ def test_hdr_metadata_with_crop_rotation_letterbox(hdr_clips, tmp_path, transfer
+ def test_p010_av1_geometry(clips, tmp_path):
+     if "MI210" in torch.cuda.get_device_name(DEVICE):
+         pytest.skip("MI210 does not expose AV1 hardware encoding")
+-    source, raw = clips(321, 321, colour=True)
++    source, raw = clips(389, 389, colour=True)
+     path = tmp_path / "av1-geometry.mkv"
+     result = transcode_video(source, path, device=DEVICE, codec="av1_vaapi", qp=1,
+-                             transforms=[Crop((256, 256), top=1, left=3), Rotate(90)])
++                             transforms=[Crop((384, 384), top=1, left=3), Rotate(90)])
+     planes = (torch.stack([f[0] for f in raw])[:, None].double(),
+               torch.stack([torch.stack(f[1:]) for f in raw]).double())
+-    expected = rotate_reference(crop_reference(planes, 1, 3, 256, 256), 90)
+-    assert_yuv_close(output_planes(path, 256, 256), expected)
++    expected = rotate_reference(crop_reference(planes, 1, 3, 384, 384), 90)
++    assert_yuv_close(output_planes(path, 384, 384), expected)
+     assert result.processed_frames == 12
+     assert probe(path)["streams"][0]["codec_name"] == "av1"
+     assert probe(path)["streams"][0]["pix_fmt"] == "yuv420p10le"
+diff --git a/test/test_vaapi_hip_yuv_reduction.py b/test/test_vaapi_hip_yuv_reduction.py
+index 801a648..f6d71ea 100644
+--- a/test/test_vaapi_hip_yuv_reduction.py
++++ b/test/test_vaapi_hip_yuv_reduction.py
+@@ -46,7 +46,8 @@ def test_strong_reduction_all_parities(clips, tmp_path, width, height, depth):
+         data, source = tmp_path / "source.yuv", tmp_path / "source.webm"
+         data.write_bytes(b"".join(p.to(torch.uint8).numpy().tobytes() for frame in raw for p in frame))
+         subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "yuv420p",
+-                        "-video_size", f"{width}x{height}", "-framerate", "24", "-i", str(data),
++                        "-video_size", f"{width}x{height}", "-framerate", "24",
++                        "-color_range", "tv", "-colorspace", "bt709", "-i", str(data),
+                         "-c:v", "libvpx-vp9", "-lossless", "1", "-cpu-used", "8", "-threads", "2",
+                         "-color_range", "tv", "-colorspace", "bt709", str(source)], check=True, capture_output=True)
+     expected = (torch.stack([f[0] for f in raw])[:, None].double(),
+diff --git a/test/utils.py b/test/utils.py
+index 1ef904c..250433c 100644
+--- a/test/utils.py
++++ b/test/utils.py
+@@ -1964,3 +1964,13 @@ UNSEEKABLE_SWF = TestAudio(
+         )
+     },
+ )
++
++
++@functools.lru_cache(None)
++def ffmpeg_encoder_supports_pixel_format(encoder, pixel_format):
++    output = subprocess.check_output(
++        ["ffmpeg", "-hide_banner", "-h", f"encoder={encoder}"], stderr=subprocess.STDOUT, text=True
++    )
++    formats = next((line.split(":", 1)[1].split() for line in output.splitlines()
++                    if "Supported pixel formats:" in line), [])
++    return pixel_format in formats
