@@ -9,7 +9,7 @@ import rockbuilder
 
 
 class SdkVerificationTest(unittest.TestCase):
-    def write_app_config(self, root, name, uses_sdk):
+    def write_app_config(self, root, name, provides_sdk):
         apps_dir = root / "apps"
         apps_dir.mkdir(exist_ok=True)
         config_path = apps_dir / f"{name}.cfg"
@@ -17,9 +17,9 @@ class SdkVerificationTest(unittest.TestCase):
             "[app_info]",
             f"APP_NAME={name}",
         ]
-        if uses_sdk is not None:
-            value = "YES" if uses_sdk else "NO"
-            lines.append(f"PROP_IS_ROCM_SDK_USED={value}")
+        if provides_sdk is not None:
+            value = "YES" if provides_sdk else "NO"
+            lines.append(f"PROP_PROVIDES_ROCM_SDK={value}")
         config_path.write_text(
             "\n".join(lines) + "\n",
             encoding="utf-8",
@@ -33,7 +33,7 @@ class SdkVerificationTest(unittest.TestCase):
             config_path = self.write_app_config(
                 root,
                 "therock_dev",
-                False,
+                True,
             )
 
             ret = rockbuilder.is_rocm_sdk_required(
@@ -58,8 +58,8 @@ class SdkVerificationTest(unittest.TestCase):
     def test_mixed_application_list_requires_sdk(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            self.write_app_config(root, "sdk_builder", False)
-            self.write_app_config(root, "sdk_consumer", True)
+            self.write_app_config(root, "sdk_builder", True)
+            self.write_app_config(root, "sdk_consumer", False)
 
             ret = rockbuilder.is_rocm_sdk_required(
                 root,
@@ -74,7 +74,7 @@ class SdkVerificationTest(unittest.TestCase):
             config_path = self.write_app_config(
                 root,
                 "therock_dev",
-                False,
+                True,
             )
             config_reader = mock.Mock()
             config_reader.get_therock_sanitizer.return_value = "NONE"
@@ -124,7 +124,7 @@ class SdkVerificationTest(unittest.TestCase):
             config_path = self.write_app_config(
                 root,
                 "sdk_consumer",
-                True,
+                False,
             )
             config_reader = mock.Mock()
             config_reader.get_therock_sanitizer.return_value = "NONE"
@@ -238,7 +238,7 @@ class SdkVerificationTest(unittest.TestCase):
             config_path = self.write_app_config(
                 root,
                 "test_app",
-                False,
+                True,
             )
             disable_env = rcb_const.RCB__ENV_VAR_DISABLE_ROCM_SDK_CHECK
             target_env = rcb_const.RCB__ENV_VAR__AMDGPU_TARGETS

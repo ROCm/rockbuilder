@@ -22,7 +22,7 @@ from lib_python.utils import get_rocm_sdk_env_variables
 from lib_python.utils import verify_env__python
 from lib_python.utils import get_python_wheel_rocm_sdk_gpu_list_str
 from lib_python.utils import get_os_memory_info
-from lib_python.repo_management import get_wheel_install_base_dir
+from lib_python.repo_management import get_sdk_dir_name, get_wheel_install_base_dir
 from pathlib import Path, PurePosixPath
 
 
@@ -164,7 +164,8 @@ def create_argument_parser_with_basic_options(rock_builder_home_dir,
     parser.add_argument(
         "--src-base-dir",
         type=Path,
-        help="Specify base directory where each application source code is checked out. Default is src_apps.",
+        help=("Source base; SDK providers use <BASE>/sdks/<APP_CONFIG_NAME>, "
+              "other apps use <BASE>/<SDK_DIR_NAME>/<APP_CONFIG_NAME>."),
         default=default_src_base_dir,
     )
     parser.add_argument(
@@ -655,7 +656,7 @@ def is_rocm_sdk_required(rock_builder_home_dir, app_list):
 
     Example:
         For only therock_dev.cfg, this returns False because that
-        configuration sets PROP_IS_ROCM_SDK_USED=NO.
+        configuration sets PROP_PROVIDES_ROCM_SDK=YES.
     """
     ret = False
     for app_name in app_list:
@@ -669,10 +670,10 @@ def is_rocm_sdk_required(rock_builder_home_dir, app_list):
                 "Expected an application configuration file: "
                 + app_cfg_path.as_posix()
             )
-        ret = app_config.getboolean(
+        ret = not app_config.getboolean(
             rcb_const.RCB__APP_CFG__SECTION_APP_INFO,
-            rcb_const.RCB__APP_CFG__KEY__PROP_IS_ROCM_SDK_USED,
-            fallback=True,
+            rcb_const.RCB__APP_CFG__KEY__PROP_PROVIDES_ROCM_SDK,
+            fallback=False,
         )
         if ret:
             break
@@ -939,6 +940,16 @@ def set_amdgpu_base_targets_environment():
         os.environ.pop(base_target_env, None)
 
 
+def get_workspace_sdk_dir_name(config_reader, clean_only=False):
+    """Read the selected SDK installation directory name without installing or building it for --clean."""
+    configured_home = config_reader.get_configured_and_existing_rocm_sdk_home() if config_reader else None
+    active_home = os.environ.get(rcb_const.RCB__ENV_VAR__ROCM_SDK_ROCM_HOME_DIR)
+    rocm_home = (configured_home or active_home) if clean_only else (active_home or configured_home)
+    if not rocm_home and config_reader and config_reader.get_python_wheel_rocm_sdk_server_url():
+        rocm_home = get_rocm_home_from_python_wheel_rocm_sdk()
+    return get_sdk_dir_name(Path(rocm_home) if rocm_home else None)
+
+
 def main():
     is_posix = not any(platform.win32_ver())
     rocm_sdk_local_build_needed = False
@@ -983,6 +994,10 @@ def main():
         Path(rocm_home) if rocm_home else None,
         os.environ.get(rcb_const.RCB__ENV_VAR__AMDGPU_TARGETS),
     )
+
+    sdk_dir_name = None
+    if is_rocm_sdk_required(rock_builder_home_dir, app_list):
+        sdk_dir_name = get_workspace_sdk_dir_name(rcb_cfg_reader, clean_only=is_clean_only(args))
 
     # add output dir to environment variables
     if args.src_dir:
@@ -1034,7 +1049,9 @@ def main():
                 prj_cfg_file,
                 wheel_install_base_dir,
                 version_override,
-                True
+                True,
+                sdk_dir_name=sdk_dir_name,
+                preserve_source_dir=bool(args.src_dir),
             )
             if prj_builder is None:
                 print("Error, could not get a project builder")
@@ -1057,7 +1074,9 @@ def main():
                 prj_cfg_file,
                 wheel_install_base_dir,
                 version_override,
-                True
+                True,
+                sdk_dir_name=sdk_dir_name,
+                preserve_source_dir=bool(args.src_dir),
             )
         else:
             # source checkout dir = "--src-base-dir" / app_name
@@ -1067,7 +1086,9 @@ def main():
                 prj_cfg_file,
                 wheel_install_base_dir,
                 version_override,
-                True
+                True,
+                sdk_dir_name=sdk_dir_name,
+                preserve_source_dir=bool(args.src_dir),
             )
         if prj_builder:
             do_therock(prj_builder, args)

@@ -14,18 +14,18 @@ fi
 # these tests does not require the installation/build of rocm sdk itself
 export RCB_DISABLE_ROCM_SDK_CHECK=1
 
-BLD_DIR="build/testapp_01"
+BLD_DIR="build/sdks/testapp_01"
 
 TEST_APP_CFG="./tests/apps/testapp_01.cfg"
 TEST_GIT_REPO_FILE=tests/repositories/test1_check_build_steps_git.tar
 
 TEST1_RES_FILE="$BLD_DIR/build_steps_clean.txt"
-TEST1_GOLDEN_FILE="tests/resources/test1/build_steps_clean.txt"
+TEST1_GOLDEN_FILE="tests/resources/testapp_01/build_steps_clean.txt"
 
 TEST2_RES_FILE="$BLD_DIR/build_steps.txt"
-TEST2_GOLDEN_FILE="tests/resources/test1/build_steps.txt"
+TEST2_GOLDEN_FILE="tests/resources/testapp_01/build_steps.txt"
 
-TEST3_RES_FILE="src_apps/testapp_01/hello_world.txt"
+TEST3_RES_FILE="src_apps/sdks/testapp_01/hello_world.txt"
 TEST3_GOLDEN_FILE="tests/resources/testapp_01/hello_world.txt"
 
 TEST1_OK=0
@@ -46,6 +46,12 @@ else
     echo "    ${TEST_GIT_REPO_FILE}"
 fi
 
+# The configured clean command only runs after its source directory exists.
+# Bootstrap a fresh test checkout before checking the clean command's output.
+if [ ! -d "src_apps/sdks/testapp_01/.git" ]; then
+    ./rockbuilder.py "${TEST_APP_CFG}" --checkout || exit 1
+fi
+
 ./rockbuilder.py ${TEST_APP_CFG} --clean
 if [ ! $? -eq 0 ]; then
     echo ""
@@ -54,7 +60,7 @@ if [ ! $? -eq 0 ]; then
     exit 1
 fi
 
-if [ !-d ${BLD_DIR} ]; then
+if [ ! -d "${BLD_DIR}" ]; then
     echo "Could not find build dir:"
     echo "    ${BLD_DIR}"
 fi
@@ -87,7 +93,7 @@ if cmp -s "$TEST3_RES_FILE" "$TEST3_GOLDEN_FILE"; then
     TEST3_OK=1
 fi
 
-if [ -v TEST1_OK ]; then
+if [ "$TEST1_OK" -eq 1 ]; then
     echo "test1_1: OK"
     #echo "The contents of $TEST2_RES_FILE and $TEST2_GOLDEN_FILE are identical."
 else
@@ -99,7 +105,7 @@ else
     exit 1
 fi
 
-if [ -v TEST2_OK ]; then
+if [ "$TEST2_OK" -eq 1 ]; then
     echo "test1_2: OK"
     #echo "The contents of $TEST1_RES_FILE and $TEST1_GOLDEN_FILE are identical."
 else
@@ -111,7 +117,7 @@ else
     exit 1
 fi
 
-if [ -v TEST3_OK ]; then
+if [ "$TEST3_OK" -eq 1 ]; then
     echo "test1_3: OK"
     #echo "The contents of $TEST3_RES_FILE and $TEST3_GOLDEN_FILE are identical."
 else

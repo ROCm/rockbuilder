@@ -6,12 +6,18 @@ import platform
 import shutil
 import subprocess
 import sys
-from lib_python.repo_management import RockProjectRepo
+from lib_python.repo_management import RockProjectRepo, get_sdk_dir_name
 from lib_python.repo_management import TAG_CHECKOUT
 from lib_python.utils import get_rocm_sdk_env_variables
 from lib_python.utils import printout_list_items
 from pathlib import Path, PurePosixPath
 import lib_python.rcb_constants as rcb_const
+
+
+def validate_app_config_name(config_path):
+    if Path(config_path).name.casefold() == rcb_const.RCB__SDK_WORKSPACE_DIR_BASENAME + ".cfg":
+        raise ValueError("Application configuration name 'sdks.cfg' is reserved for SDK build workspaces")
+
 
 class ConfigReader(configparser.ConfigParser):
     def __init__(
@@ -22,6 +28,7 @@ class ConfigReader(configparser.ConfigParser):
 
         self._is_app_config = False
         self._is_app_list_config = False
+        validate_app_config_name(cfg_path)
         self.cfg_path = cfg_path
         if self.cfg_path.exists():
             try:
@@ -140,12 +147,15 @@ class RockProjectBuilder(configparser.ConfigParser):
         app_cfg_path: Path,
         package_output_dir,
         version_override,
+        sdk_dir_name=None,
+        preserve_source_dir=False,
     ):
         super(RockProjectBuilder, self).__init__(allow_no_value=True)
 
         self.is_posix = not any(platform.win32_ver())
         self.rock_builder_root_dir = rock_builder_root_dir
         self.app_cfg_base_name = app_cfg_base_name
+        validate_app_config_name(app_cfg_path)
         self.app_cfg_path = app_cfg_path
         self.package_output_dir = package_output_dir
         if self.app_cfg_path.exists():
@@ -182,11 +192,12 @@ class RockProjectBuilder(configparser.ConfigParser):
             self.repo_depth = 1
             self.repo_tags = None
 
-        if self.has_option(rcb_const.RCB__APP_CFG__SECTION_APP_INFO, rcb_const.RCB__APP_CFG__KEY__PROP_IS_ROCM_SDK_USED):
-            self.use_rocm_sdk = self._get_app_info_boolean_value(rcb_const.RCB__APP_CFG__KEY__PROP_IS_ROCM_SDK_USED)
-        else:
-            self.use_rocm_sdk = True
-        print(rcb_const.RCB__APP_CFG__KEY__PROP_IS_ROCM_SDK_USED + ": " + str(self.use_rocm_sdk))
+        self.provides_rocm_sdk = self.getboolean(
+            rcb_const.RCB__APP_CFG__SECTION_APP_INFO,
+            rcb_const.RCB__APP_CFG__KEY__PROP_PROVIDES_ROCM_SDK,
+            fallback=False,
+        )
+        print(rcb_const.RCB__APP_CFG__KEY__PROP_PROVIDES_ROCM_SDK + ": " + str(self.provides_rocm_sdk))
 
         # If the project's version_override parameter has been set, then use that version
         # instead of using the version specified in the project.cfg file
@@ -268,10 +279,20 @@ class RockProjectBuilder(configparser.ConfigParser):
         self.CMD_POST_INSTALL = self._get_cmd_phase_allowing_os_override(rcb_const.RCB__APP_CFG__KEY__CMD_POST_INSTALL)
 
         self.app_root_dir_path = Path(rock_builder_root_dir)
-        self.app_src_dir_path = app_src_dir
-        self.app_build_dir_path = (
-            rcb_const.RCB__APP_BUILD_ROOT_DIR / self.app_cfg_base_name
-        )
+        if self.provides_rocm_sdk:
+            workspace_group = rcb_const.RCB__SDK_WORKSPACE_DIR_BASENAME
+        else:
+            rocm_home = os.environ.get(rcb_const.RCB__ENV_VAR__ROCM_SDK_ROCM_HOME_DIR)
+            workspace_group = sdk_dir_name or get_sdk_dir_name(Path(rocm_home) if rocm_home else None)
+            if workspace_group.casefold() == rcb_const.RCB__SDK_WORKSPACE_DIR_BASENAME:
+                raise ValueError("SDK installation name 'sdks' is reserved for SDK build workspaces")
+        self.app_src_dir_path = Path(app_src_dir)
+        if not preserve_source_dir:
+            self.app_src_dir_path = self.app_src_dir_path.parent / workspace_group / self.app_src_dir_path.name
+        build_base_dir = rcb_const.RCB__APP_BUILD_ROOT_DIR / workspace_group
+        self.app_build_dir_path = build_base_dir / self.app_cfg_base_name
+        os.environ["RCB_SRC_DIR"] = self.app_src_dir_path.parent.as_posix()
+        os.environ["RCB_BUILD_DIR"] = build_base_dir.as_posix()
 
         self.cmd_execution_dir = self._get_app_info_config_value(rcb_const.RCB__APP_CFG__KEY__CMD_EXEC_DIR)
         if self.cmd_execution_dir is None:
@@ -539,7 +560,7 @@ class RockProjectBuilder(configparser.ConfigParser):
 
     def do_env_setup(self):
         rocm_sdk_setup_cmd_list = None
-        if self.use_rocm_sdk:
+        if not self.provides_rocm_sdk:
             if "ROCM_HOME" in os.environ:
                 rocm_home_root_path = Path(os.environ["ROCM_HOME"])
                 rocm_home_root_path = rocm_home_root_path.resolve()
@@ -710,6 +731,8 @@ class RockExternalProjectListManager(configparser.ConfigParser):
         package_output_dir: Path,
         version_override,
         printout_err: bool,
+        sdk_dir_name=None,
+        preserve_source_dir=False,
     ):
         ret = None
         try:
@@ -720,6 +743,8 @@ class RockExternalProjectListManager(configparser.ConfigParser):
                 app_cfg_path,
                 package_output_dir,
                 version_override,
+                sdk_dir_name=sdk_dir_name,
+                preserve_source_dir=preserve_source_dir,
             )
         except ValueError as e:
             if printout_err:

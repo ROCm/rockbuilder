@@ -621,9 +621,7 @@ def get_rocm_sdk_env_variables(rocm_home_root_path:Path,
     else:
         err_happened = True
         print("")
-        print("Error, " + rcb_const.RCB__APP_CFG__KEY__PROP_IS_ROCM_SDK_USED +
-              " is not set to FALSE in application config file")
-        print("   or ROCM_HOME is not defined")
+        print("Error, ROCM_HOME is not defined or does not identify a usable ROCm SDK")
         print("   or existing ROCM SDK build is not detected in directory:")
         print(rocm_home_root_path.as_posix())
         print("")
