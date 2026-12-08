@@ -155,8 +155,10 @@ rocm_sdk_build_config = ['therock_10_0']
 gpus = ['gfx90a']
 ```
 
-The 10.0 build uses `src_apps/therock_10_0`, `build/therock_10_0`, and installs
-to `/opt/rcb/rocm_10_0_0` when writable or `~/rcb/rocm_10_0_0` otherwise.
+SDK build directories follow the configuration name, for example
+`src_apps/sdks/therock_dev` and `build/sdks/therock_dev` for development builds.
+The 10.0 build installs to `/opt/rcb/rocm_10_0_0` when writable or
+`~/rcb/rocm_10_0_0` otherwise.
 RockBuilder adds the resolved `rocm_sdk_home` path after installation.
 
 To build TheRock `main`, use:
@@ -169,7 +171,7 @@ rocm_sdk_build_config = ['therock_dev']
 gpus = ['gfx90a']
 ```
 
-Development builds use `src_apps/therock_dev` and `build/therock_dev`. The
+Development builds use `src_apps/sdks/therock_dev` and `build/sdks/therock_dev`. The
 install directory includes the full ROCm version from `version.json` and the
 short revision from `RCB_TAG_CHECKOUT`, for example
 `/opt/rcb/rocm_dev_10_1_0_a1b2c3d`.
@@ -250,7 +252,7 @@ Applications are built and installed in the listed order above. Each application
 Built Python wheels are copied below `packages/whl` using this layout:
 
 ```text
-<rocm-sdk-id>/<gpu-targets>/<application>/<wheel>
+<SDK_DIR_NAME>/<gpu-targets>/<application>/<wheel>
 ```
 
 For example:
@@ -259,8 +261,8 @@ For example:
 packages/whl/rocm_dev_10_1_0_4144ab3/gfx90a/torch/torch-....whl
 ```
 
-The SDK identifier matches the resolved `ROCM_HOME` installation directory
-name. GPU targets are sorted and combined into one directory name for
+`<SDK_DIR_NAME>` is the sanitized name of the resolved SDK installation
+directory (`ROCM_HOME`). GPU targets are sorted and combined into one directory name for
 multi-GPU builds. Existing wheel directories are not migrated.
 
 ## Build Applications One By One
@@ -342,9 +344,40 @@ python examples/torch_attention_check.py
 
 RockBuilder also supports optional build arguments as follows:
 
+### SDK providers and application workspaces
+
+Set `PROP_PROVIDES_ROCM_SDK=YES` in an SDK builder's `[app_info]` section.
+The default is `NO`: ordinary applications use the selected SDK. This replaces
+`PROP_IS_ROCM_SDK_USED`; migrate an old `NO` setting to the new `YES` setting.
+The three standalone build-test configurations act as mock SDK providers.
+
+```text
+src_apps/sdks/therock_10_3/          # SDK source
+build/sdks/therock_10_3/             # SDK phase stamps
+src_apps/<SDK_DIR_NAME>/<APP_CONFIG_NAME>/  # Application source
+build/<SDK_DIR_NAME>/<APP_CONFIG_NAME>/     # Application build and phase stamps
+```
+
+`<SDK_DIR_NAME>` is the sanitized name of the resolved SDK installation
+directory, using the same rule as wheel package paths. For example, an SDK installed at `/opt/rcb/therock_10_3`
+uses application paths below `src_apps/therock_10_3` and `build/therock_10_3`.
+The reserved `sdks` level keeps SDK builds separate from application builds;
+the filename `sdks.cfg` is forbidden, and an SDK installation must have a
+different directory name.
+GPU targets do not add another directory level to source/build paths.
+
+`--src-base-dir` changes the parent of these directories. An explicit `--src-dir`
+keeps the exact source path for either kind of configuration, while build/stamp
+paths keep their namespace. `--clean` resolves the configured SDK without
+installing or building it. Existing source/build directories are left intact;
+the first checkout in this layout creates a new tree rather than moving one.
+The Python virtual environment remains shared, so switching SDKs can still
+require installing matching Python packages.
+
 ### Checkout Only the Source Code
 
-This command checks out the source code for the PyTorch 2.8–related applications without building them. The source code will be checked out to the `src_apps` directory.
+This command checks out the PyTorch 2.8–related applications without building
+them, below `src_apps/<SDK_DIR_NAME>`.
 
 ```bash
 python rockbuilder.py --checkout apps/torch_rocm_28.apps
@@ -352,7 +385,8 @@ python rockbuilder.py --checkout apps/torch_rocm_28.apps
 
 ### Checkout Source Code to a Custom Directory
 
-This command checks out the source code for each project to the `custom_src_location` directory instead of the default `src_apps` directory.
+This command checks out each project below `custom_src_location/<SDK_DIR_NAME>`
+instead of `src_apps/<SDK_DIR_NAME>`.
 
 ```bash
 python rockbuilder.py --checkout --src-base-dir custom_src_location apps/torch_rocm_28.apps
@@ -372,7 +406,7 @@ python rockbuilder.py apps/torchaudio.cfg --output-dir test
 The resulting wheel is copied to:
 
 ```text
-test/<rocm-sdk-id>/<gpu-targets>/torchaudio/<wheel>
+test/<SDK_DIR_NAME>/<gpu-targets>/torchaudio/<wheel>
 ```
 
 ### Checkout the Source Code of a Single Application to a Custom Directory

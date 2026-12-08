@@ -14,7 +14,7 @@ fi
 # these tests does not require the installation/build of rocm sdk itself
 export RCB_DISABLE_ROCM_SDK_CHECK=1
 
-BLD_DIR="build/testapp_02"
+BLD_DIR="build/sdks/testapp_02"
 
 TEST_APP_CFG="./tests/apps/testapp_02.cfg"
 

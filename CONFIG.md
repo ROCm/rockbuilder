@@ -111,7 +111,7 @@ RockBuilder provides these initial TheRock configurations:
 - `apps/therock_dev.cfg`: `main`
 
 Their source and build directories are based on the configuration filename,
-such as `src_apps/therock_dev` and `build/therock_dev`. Both retain
+such as `src_apps/sdks/therock_dev` and `build/sdks/therock_dev`. Both retain
 `APP_NAME=therock`, so they share common files under
 `changes/files/therock/common`.
 
@@ -393,10 +393,10 @@ CMD_INSTALL = RCB_CALLBACK__INSTALL_PYTHON_WHEEL ${RCB_APP_SRC_DIR}/py/dist
 The default wheel output layout is:
 
 ```text
-packages/whl/<rocm-sdk-id>/<gpu-targets>/<application>/<wheel>
+packages/whl/<SDK_DIR_NAME>/<gpu-targets>/<application>/<wheel>
 ```
 
-`<rocm-sdk-id>` is the resolved ROCm SDK installation directory name, such as
+`<SDK_DIR_NAME>` is the sanitized name of the resolved SDK installation directory, such as
 `rocm_dev_10_1_0_4144ab3`. `<gpu-targets>` contains the sorted build targets.
 The `--output-dir` option changes only the output base; RockBuilder still adds
 the SDK, GPU, and application directories. Existing wheel directories are not

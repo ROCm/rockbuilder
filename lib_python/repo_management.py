@@ -37,12 +37,12 @@ def _sanitize_artifact_path_component(value: str) -> str:
     return ret
 
 
-# Use the installed ROCm SDK directory name as its artifact identifier.
+# Get the sanitized name of the resolved ROCm SDK installation directory.
 # Input: the ROCm SDK root directory, or None when no ROCm SDK is used.
 # Returns: the filesystem-safe directory name or "no_rocm_sdk".
 # Example: "/opt/rcb/rocm_dev_10_1_0_4144ab3" returns
 # "rocm_dev_10_1_0_4144ab3".
-def get_rocm_sdk_artifact_id(rocm_home: Path | None) -> str:
+def get_sdk_dir_name(rocm_home: Path | None) -> str:
     ret = "no_rocm_sdk"
     if rocm_home is not None:
         rocm_home = Path(rocm_home).resolve()
@@ -77,7 +77,7 @@ def get_wheel_install_base_dir(
 ) -> Path:
     ret = (
         Path(output_dir)
-        / get_rocm_sdk_artifact_id(rocm_home)
+        / get_sdk_dir_name(rocm_home)
         / get_gpu_artifact_id(gpu_targets)
     )
     return ret

@@ -5,7 +5,7 @@ from unittest import mock
 
 from lib_python.repo_management import RockProjectRepo
 from lib_python.repo_management import get_gpu_artifact_id
-from lib_python.repo_management import get_rocm_sdk_artifact_id
+from lib_python.repo_management import get_sdk_dir_name
 from lib_python.repo_management import get_wheel_install_base_dir
 
 
@@ -28,36 +28,36 @@ class WheelArtifactPathTest(unittest.TestCase):
         version_file.write_text(version + "\n", encoding="utf-8")
         return rocm_home
 
-    def test_sdk_id_matches_resolved_install_directory_name(self):
+    def test_sdk_dir_name_matches_resolved_install_directory_name(self):
         rocm_home = self.create_rocm_home()
 
         self.assertEqual(
-            get_rocm_sdk_artifact_id(rocm_home),
+            get_sdk_dir_name(rocm_home),
             "rocm_dev_10_1_0_4144ab3",
         )
 
-    def test_sdk_id_does_not_require_installed_version_metadata(self):
+    def test_sdk_dir_name_does_not_require_installed_version_metadata(self):
         rocm_home = self.temp_path / "rocm_10_0_0"
         rocm_home.mkdir()
 
         self.assertEqual(
-            get_rocm_sdk_artifact_id(rocm_home),
+            get_sdk_dir_name(rocm_home),
             "rocm_10_0_0",
         )
 
-    def test_sdk_id_sanitizes_install_directory_name(self):
+    def test_sdk_dir_name_sanitizes_install_directory_name(self):
         rocm_home = self.create_rocm_home(
             name="rocm dev 10_2_0+abc",
         )
 
         self.assertEqual(
-            get_rocm_sdk_artifact_id(rocm_home),
+            get_sdk_dir_name(rocm_home),
             "rocm_dev_10_2_0plusabc",
         )
 
-    def test_sdk_id_supports_builds_without_rocm(self):
+    def test_sdk_dir_name_supports_builds_without_rocm(self):
         self.assertEqual(
-            get_rocm_sdk_artifact_id(None),
+            get_sdk_dir_name(None),
             "no_rocm_sdk",
         )
 
@@ -80,7 +80,7 @@ class WheelArtifactPathTest(unittest.TestCase):
             "10.2.0-dev",
             "rocm_dev_10_2_0_abcdef0",
         )
-        sdk_id = get_rocm_sdk_artifact_id(rocm_home)
+        sdk_dir_name = get_sdk_dir_name(rocm_home)
 
         output_dir = get_wheel_install_base_dir(
             self.temp_path / "custom",
@@ -92,7 +92,7 @@ class WheelArtifactPathTest(unittest.TestCase):
             output_dir,
             self.temp_path
             / "custom"
-            / sdk_id
+            / sdk_dir_name
             / "gfx942_gfx950",
         )
 

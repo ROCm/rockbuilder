@@ -399,7 +399,7 @@ class ConfigStampInvalidationTest(unittest.TestCase):
             phase_stamps = []
             init_stamps = []
             for config_name in rcb_const.RCB__THEROCK_CONFIGS:
-                build_dir = temp_path / "build" / config_name
+                build_dir = temp_path / "build" / "sdks" / config_name
                 build_dir.mkdir(parents=True)
                 phase_stamps.extend(
                     build_dir / f"{phase_name}.done"
@@ -431,7 +431,7 @@ class ConfigStampInvalidationTest(unittest.TestCase):
             )
             checkout_stamp = (
                 temp_path
-                / "build/therock_10_0"
+                / "build/sdks/therock_dev"
                 / f"{rcb_const.RCB__APP_CFG__KEY__CMD_CHECKOUT}.done"
             )
             checkout_stamp.parent.mkdir(parents=True)

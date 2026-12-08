@@ -111,7 +111,7 @@ def invalidate_therock_phase_stamps(build_root_dir=None):
         rcb_const.RCB__APP_CFG__KEY__CMD_POST_INSTALL,
     ]
     for config_name in rcb_const.RCB__THEROCK_CONFIGS:
-        therock_build_dir = Path(build_root_dir) / config_name
+        therock_build_dir = Path(build_root_dir) / rcb_const.RCB__SDK_WORKSPACE_DIR_BASENAME / config_name
         for phase_name in phase_names:
             stamp_path = therock_build_dir / f"{phase_name}.done"
             stamp_path.unlink(missing_ok=True)
