@@ -1,0 +1,145 @@
+From 2168c67bc602796a5300c7fe45bcf280b64af0e4 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 9 Dec 2026 19:42:48 -0800
+Subject: [PATCH] amd-mesa: Backport LLVM 24 shader
+ builders
+
+Enabling Mesa's LLVM backend in TheRock 10.3 exposed an
+API incompatibility between its pinned Mesa source and
+SDK LLVM 24. Mesa created a shader builder with only an
+LLVM context, then configured fast-math flags before an
+insertion point established the owning module. LLVM
+rejected that access and terminated the process during
+gfx90a readback shader compilation.
+
+Backport the module-aware AMD shader builder setup
+already present in the dev Mesa source. Pass the shader
+module to the builder and use
+LLVMCreateBuilderForModule on LLVM 24 and newer,
+including for the temporary entry-block builder. Keep
+context-based builders for older LLVM versions and
+retain the pinned Mesa source revision.
+
+Details:
+- Its pinned Mesa predates module-aware builders.
+- Fast-math setup accesses a builder before its
+  insertion point establishes the owning module.
+
+Fix:
+- Apply the AMD LLVM builder adaptation from the
+  dev Mesa snapshot in the private source copy.
+- Keep the older-LLVM fallback and source pin.
+- Dev Mesa already includes this adaptation.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+diff --git a/third-party/sysdeps/linux/amd-mesa/llvm-module-builders.patch b/third-party/sysdeps/linux/amd-mesa/llvm-module-builders.patch
+new file mode 100644
+index 0000000..c56c2f7
+--- /dev/null
++++ b/third-party/sysdeps/linux/amd-mesa/llvm-module-builders.patch
+@@ -0,0 +1,90 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Mika Laitio <mika.laitio@amd.com>
++Subject: [PATCH] amd/llvm: Use module-aware LLVM 24
++ builders
++
++The AMD shader builder was created from an LLVM context
++without an owning module. Fast-math setup accessed it
++before any insertion point had been assigned. LLVM 24
++rejects this access, terminating Mesa's shader
++compilation and applications using the affected path,
++including gfx90a VAAPI readback.
++
++Pass the shader module into ac_create_builder and use
++LLVMCreateBuilderForModule on LLVM 24 and newer. Apply
++the same module-aware setup to the temporary
++entry-block builder, and retain context-based creation
++for older LLVM versions. This adapts the builder setup
++already present in the dev Mesa source.
++
++Details:
++- ac_create_builder sets fast-math flags before its
++  insertion point, triggering LLVM's fatal usage error.
++- The dev Mesa snapshot already uses module builders;
++  the Mesa snapshot pinned by TheRock 10.3 does not.
++
++Fix:
++- Adapt the module-aware builder setup from dev Mesa
++  snapshot
++  62f6a7b7ddea9d15a2b482e4d3524ea0ac271367.
++- Pass the module through ac_create_builder and use
++  LLVMCreateBuilderForModule for LLVM 24 and newer.
++- Update the temporary entry-block builder as well.
++- Keep context-based builders for older LLVM versions.
++
++Generated-by: LLM
++Signed-off-by: Mika Laitio <mika.laitio@amd.com>
++---
++--- a/src/amd/llvm/ac_llvm_util.h
+++++ b/src/amd/llvm/ac_llvm_util.h
++@@ -65,7 +65,7 @@
++                           const char *attr);
++ void ac_dump_module(LLVMModuleRef module);
++ LLVMModuleRef ac_create_module(LLVMTargetMachineRef tm, LLVMContextRef ctx);
++-LLVMBuilderRef ac_create_builder(LLVMContextRef ctx, enum ac_float_mode float_mode);
+++LLVMBuilderRef ac_create_builder(LLVMModuleRef module, enum ac_float_mode float_mode);
++ void ac_enable_signed_zeros(struct ac_llvm_context *ctx);
++ void ac_disable_signed_zeros(struct ac_llvm_context *ctx);
++
++--- a/src/amd/llvm/ac_llvm_helper.cpp
+++++ b/src/amd/llvm/ac_llvm_helper.cpp
++@@ -133,9 +133,13 @@
++    return module;
++ }
++
++-LLVMBuilderRef ac_create_builder(LLVMContextRef ctx, enum ac_float_mode float_mode)
++-{
++-   LLVMBuilderRef builder = LLVMCreateBuilderInContext(ctx);
+++LLVMBuilderRef ac_create_builder(LLVMModuleRef module, enum ac_float_mode float_mode)
+++{
+++#if LLVM_VERSION_MAJOR >= 24
+++   LLVMBuilderRef builder = LLVMCreateBuilderForModule(module);
+++#else
+++   LLVMBuilderRef builder = LLVMCreateBuilderInContext(LLVMGetModuleContext(module));
+++#endif
++
++    FastMathFlags flags;
++
++--- a/src/amd/llvm/ac_llvm_build.c
+++++ b/src/amd/llvm/ac_llvm_build.c
++@@ -48,7 +48,7 @@
++    ctx->exports_color_null = exports_color_null;
++    ctx->exports_mrtz = exports_mrtz;
++    ctx->module = ac_create_module(compiler->tm, ctx->context);
++-   ctx->builder = ac_create_builder(ctx->context, float_mode);
+++   ctx->builder = ac_create_builder(ctx->module, float_mode);
++
++    ctx->voidt = LLVMVoidTypeInContext(ctx->context);
++    ctx->i1 = LLVMInt1TypeInContext(ctx->context);
++@@ -2383,7 +2383,11 @@
++    LLVMValueRef function = LLVMGetBasicBlockParent(current_block);
++    LLVMBasicBlockRef first_block = LLVMGetEntryBasicBlock(function);
++    LLVMValueRef first_instr = LLVMGetFirstInstruction(first_block);
+++#if LLVM_VERSION_MAJOR >= 24
+++   LLVMBuilderRef first_builder = LLVMCreateBuilderForModule(ac->module);
+++#else
++    LLVMBuilderRef first_builder = LLVMCreateBuilderInContext(ac->context);
+++#endif
++    LLVMValueRef res;
++
++    if (first_instr) {
+diff --git a/third-party/sysdeps/linux/amd-mesa/patch_source.sh b/third-party/sysdeps/linux/amd-mesa/patch_source.sh
+index e405b5f..4ce8581 100644
+--- a/third-party/sysdeps/linux/amd-mesa/patch_source.sh
++++ b/third-party/sysdeps/linux/amd-mesa/patch_source.sh
+@@ -25,6 +25,9 @@ LIBVA_SOURCE="$LIBVA_SUBPROJECT_DIR/va/va.c"
+ LIBVA_DRM_UTILS="$LIBVA_SUBPROJECT_DIR/va/drm/va_drm_utils.c"
+ echo "Patching sources..."
+
++# The pinned Mesa predates LLVM 24 module-aware shader builders.
++patch -d "$SOURCE_DIR" -p1 < "$SCRIPT_DIR/llvm-module-builders.patch"
++
+ # Replace 'gallium_drv_video' in shared_library() calls with 'rocm_sysdeps_gallium_drv_video'
+ sed -i -E "/shared_library\(/,/\)/ s/'gallium_drv_video'/'rocm_sysdeps_gallium_drv_video'/" "$VA_MESON_BUILD"
+ # The amdgpu VA driver name patched into libva below depends on this rename.

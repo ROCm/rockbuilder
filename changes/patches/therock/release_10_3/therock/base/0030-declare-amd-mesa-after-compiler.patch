@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Wed, 09 Dec 2026 14:00:00 -0800
+Subject: [PATCH] amd-mesa: Declare Linux Mesa after
+ compiler
+
+TheRock declared Linux Mesa while setting up bundled
+system dependencies, before declaring its SDK compiler.
+Mesa's LLVM backend is needed for CDNA GPUs such as
+gfx90a, but adding the amd-llvm dependency at that
+point would reference a target that CMake had not
+declared yet.
+
+Move the Linux Mesa subproject and its artifact
+declaration immediately after the compiler declaration.
+This lets Mesa depend on the matching SDK LLVM while
+preserving its source and build directories, existing
+Linux and bundled-dependency conditions, and Windows
+configuration. The following Mesa patch can then enable
+the LLVM backend using that declared dependency.
+
+Details:
+- CDNA tiled readback and encoder DPB copies need
+  the matching SDK LLVM shader backend.
+- A later patch declares amd-llvm as a runtime
+  dependency; its target must already exist.
+
+Fix:
+- Declare Linux Mesa after the compiler and
+  keep its existing source and build paths.
+- Move its artifact declaration with it and use
+  the same descriptor via its root-relative path.
+- Preserve the bundle, Linux and Mesa guards.
+  Windows Mesa configuration is unchanged.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -532,6 +532,20 @@
+ endif()
+ add_subdirectory(third-party/googletest)
+ add_subdirectory(compiler)
++# Linux Mesa needs the matching LLVM shader backend for CDNA buffer copies
++# and tiled readback. Declare it after the compiler, keeping its build paths.
++if(THEROCK_BUNDLE_SYSDEPS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND THEROCK_ENABLE_SYSDEPS_AMD_MESA)
++  add_subdirectory(third-party/sysdeps/linux/amd-mesa)
++  therock_provide_artifact(sysdeps-amd-mesa
++    TARGET_NEUTRAL
++    DESCRIPTOR third-party/sysdeps/linux/artifact-amd-mesa.toml
++    COMPONENTS
++      dev
++      lib
++    SUBPROJECT_DEPS
++      therock-amd-mesa
++  )
++endif()
+ add_subdirectory(third-party)
+ add_subdirectory(core)
+ add_subdirectory(debug-tools)
+diff --git a/third-party/sysdeps/linux/CMakeLists.txt b/third-party/sysdeps/linux/CMakeLists.txt
+--- a/third-party/sysdeps/linux/CMakeLists.txt
++++ b/third-party/sysdeps/linux/CMakeLists.txt
+@@ -47,20 +47,6 @@
+   )
+ endif()
+
+-# Optional sysdep: amd-mesa
+-if(THEROCK_ENABLE_SYSDEPS_AMD_MESA)
+-  add_subdirectory(amd-mesa)
+-  therock_provide_artifact(sysdeps-amd-mesa
+-    TARGET_NEUTRAL
+-    DESCRIPTOR artifact-amd-mesa.toml
+-    COMPONENTS
+-      dev
+-      lib
+-    SUBPROJECT_DEPS
+-      therock-amd-mesa
+-  )
+-endif()
+-
+ # Optional sysdep: expat
+ if(THEROCK_ENABLE_SYSDEPS_EXPAT)
+   add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../common/expat" "${CMAKE_CURRENT_BINARY_DIR}/expat")

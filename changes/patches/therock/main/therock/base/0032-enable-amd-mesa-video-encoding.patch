@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Sat, 05 Dec 2026 19:10:13 -0800
+Subject: [PATCH] amd-mesa: Enable hardware encoding and
+ more decoding
+
+The SDK's bundled Mesa driver exposed decoding but no
+encoding entrypoints. Its LLVM shader compiler backend
+was also disabled. On CDNA GPUs such as gfx90a, Mesa's
+alternative ACO compiler is unsupported, so tiled
+readback failed with EIO and encoder buffer growth
+could assert when using an absent GPU command stream.
+
+Enable H.264, HEVC and AV1 encoding and additional
+decoding support, while building Mesa's LLVM backend
+against the matching SDK headers, tools and shared
+library when the SDK compiler target is enabled. This
+supplies the GPU helper shaders required by CDNA. The
+GPU and firmware still determine which codec profiles
+are available.
+
+Enabling LLVM also requires the installed driver to
+find SDK LLVM at runtime. Link Mesa and libva with
+$ORIGIN:$ORIGIN/../../llvm/lib so neighboring SDK
+dependencies and the SDK LLVM library are found without
+LD_LIBRARY_PATH. These relative paths keep the complete
+SDK installation relocatable.
+
+Details:
+- In the pinned Mesa versions, ACO supports Radeon GPUs
+  such as gfx1100 and gfx1201 but excludes CDNA.
+- CDNA GPUs such as gfx90a require Mesa's LLVM backend
+  to compile GPU helper shaders for these operations.
+  Without LLVM, gfx90a has no Mesa compute context.
+- Tiled transfers return EIO, and encoder buffer growth
+  asserts when accessing the absent command stream.
+- Mesa must use matching LLVM headers, tools and
+  runtime libraries from the same SDK dependency.
+- Enabling LLVM also requires Mesa to find the
+  corresponding SDK LLVM library at runtime.
+- SDK libva selects the bundled Linux driver; its
+  original decode-only configuration exposed no encode
+  entrypoints.
+- The original decode-only scope came from TheRock PR
+  2267 for rocDecode and rocJPEG. PR 5754 replaced
+  amd-decode-only with an explicit decoder list.
+
+Fix:
+- Enable H.264, HEVC and AV1 hardware encoders.
+- Retain VP9/JPEG decoding and add MPEG-1/2
+  and VC-1 decoding where hardware supports it.
+- Share the codec list across both Meson phases.
+- Encoding enables RadeonSI graphics/compute,
+  which requires libelf. Declare bundled
+  elfutils as a runtime dependency.
+- The preceding dependency-discovery patch
+  forwards its pkg-config path to Meson.
+- Use the matching SDK LLVM shader backend
+  when the compiler target is enabled.
+  Build switches cannot add hardware profiles.
+- Add amd-llvm as a runtime dependency.
+- Pin llvm-config in a Meson native file to
+  the declared SDK dependency, never host PATH.
+  Apply identical options in both phases.
+- Link shared LLVM and disable C++ RTTI for
+  compatibility with LLVM_ENABLE_RTTI=OFF.
+- Disable the unused CPU draw LLVM JIT. Its
+  debug-info API calls do not compile with
+  this SDK's LLVM 24; GPU LLVM remains enabled.
+- Compiler-free builds retain ACO-only support
+  and report the CDNA limitation explicitly.
+  Windows Mesa configuration is unchanged.
+- Link Mesa and libva with $ORIGIN plus the relative
+  SDK LLVM directory in both Meson setup phases.
+  libva dlopens Mesa, which must find SDK LLVM
+  without LD_LIBRARY_PATH or host configuration.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+diff --git a/third-party/sysdeps/linux/amd-mesa/CMakeLists.txt b/third-party/sysdeps/linux/amd-mesa/CMakeLists.txt
+--- a/third-party/sysdeps/linux/amd-mesa/CMakeLists.txt
++++ b/third-party/sysdeps/linux/amd-mesa/CMakeLists.txt
+@@ -4,6 +4,20 @@
+ if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+     # setup submodule project
+     set(_source_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../common/mesa-fork")
++
++    # ACO does not support CDNA. Use the SDK LLVM backend when its compiler
++    # target is enabled; a compiler-free build retains ACO-only support.
++    set(_mesa_llvm_deps)
++    set(_mesa_use_llvm OFF)
++    set(_mesa_llvm_config "")
++    if(TARGET amd-llvm)
++      set(_mesa_llvm_deps amd-llvm)
++      set(_mesa_use_llvm ON)
++      get_target_property(_mesa_llvm_dist_dir amd-llvm THEROCK_DIST_DIR)
++      set(_mesa_llvm_config "${_mesa_llvm_dist_dir}/lib/llvm/bin/llvm-config")
++    else()
++      message(STATUS "Linux AMD Mesa: ACO-only build; CDNA transfers/encoding require LLVM")
++    endif()
+
+     therock_cmake_subproject_declare(therock-amd-mesa
+       HARDENING_DEFERRED "amd-mesa (Meson)"
+@@ -17,11 +31,14 @@
+       OUTPUT_ON_FAILURE
+       CMAKE_ARGS
+         "-DSOURCE_DIR=${_source_dir}"
+-        "-DPATCHELF=${PATCHELF}"
+         "-DMESON_BUILD=${MESON_BUILD}"
+         "-DPython3_EXECUTABLE=${Python3_EXECUTABLE}"
++        "-DTHEROCK_AMD_MESA_USE_LLVM=${_mesa_use_llvm}"
++        "-DTHEROCK_AMD_MESA_LLVM_CONFIG=${_mesa_llvm_config}"
+       RUNTIME_DEPS
+         therock-libdrm
++        ${THEROCK_BUNDLED_ELFUTILS}
++        ${_mesa_llvm_deps}
+       INSTALL_DESTINATION
+         lib/rocm_sysdeps
+       INTERFACE_INCLUDE_DIRS
+@@ -54,12 +71,45 @@
+ # Otherwise, this is the sub-project build.
+ cmake_minimum_required(VERSION 3.25)
+ project(MESA_BUILD)
+-if(NOT PATCHELF OR NOT MESON_BUILD)
+-  message(FATAL_ERROR "Missing PATCHELF or MESON_BUILD from super-project")
++if(NOT MESON_BUILD)
++  message(FATAL_ERROR "Missing MESON_BUILD from super-project")
+ endif()
+
+ include("${THEROCK_SOURCE_DIR}/cmake/therock_meson_env.cmake")
+ therock_get_meson_compiler_env(_meson_cc _meson_cxx)
++
++# Keep both Meson setup phases in sync. These switches compile codec support;
++# the GPU and firmware still determine which VAAPI profiles are available.
++set(_mesa_video_codecs
++  h264dec h264enc
++  h265dec h265enc
++  av1dec av1enc
++  vp9dec jpegdec
++  mpeg12dec vc1dec
++)
++list(JOIN _mesa_video_codecs "," _mesa_video_codecs)
++
++# Pin Meson's LLVM discovery to the declared SDK dependency. Never fall back
++# to an unrelated host llvm-config, even if one is present on PATH.
++set(_mesa_llvm_args -Dllvm=disabled)
++if(THEROCK_AMD_MESA_USE_LLVM)
++  if(NOT EXISTS "${THEROCK_AMD_MESA_LLVM_CONFIG}")
++    message(FATAL_ERROR "SDK llvm-config is missing: ${THEROCK_AMD_MESA_LLVM_CONFIG}")
++  endif()
++  file(TO_CMAKE_PATH "${THEROCK_AMD_MESA_LLVM_CONFIG}" _mesa_llvm_config)
++  set(_mesa_llvm_native_file "${CMAKE_CURRENT_BINARY_DIR}/llvm-native.ini")
++  file(WRITE "${_mesa_llvm_native_file}" "[binaries]\nllvm-config = '${_mesa_llvm_config}'\n")
++  set(_mesa_llvm_args
++    --native-file "${_mesa_llvm_native_file}"
++    -Dllvm=enabled
++    -Dshared-llvm=enabled
++    # VAAPI needs the GPU backend, not Gallium's CPU draw JIT. The latter
++    # also uses LLVM debug-info APIs not yet compatible with LLVM 24.
++    -Ddraw-use-llvm=false
++    # Compatible with the SDK's LLVM_ENABLE_RTTI=OFF build.
++    -Dcpp_rtti=false
++  )
++endif()
+
+ # Meson does not consume CMake's dependency provider. Forward all declared
+ # dependency pkg-config directories into both setup phases.
+@@ -72,6 +122,8 @@
+
+ set(PATCH_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/../patch_source")
+
++# libva dlopens Mesa, so the driver needs its own path to SDK LLVM.
++# Both setup phases preserve literal $ORIGIN to keep the SDK relocatable.
+ add_custom_target(
+   meson_build ALL
+   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+@@ -86,7 +138,7 @@
+     # Step 1: Initial meson setup to download libva-2.22.0 subproject
+     # This is required before patching because patch_source.sh modifies files in the libva subproject
+     "${CMAKE_COMMAND}" -E env
+-      "LDFLAGS=-Wl,-rpath='$$ORIGIN'"
++      "LDFLAGS=-Wl,-rpath='$$ORIGIN:$$ORIGIN/../../llvm/lib'"
+       "CC=${_meson_cc}"
+       "CXX=${_meson_cxx}"
+       --
+@@ -108,9 +160,9 @@
+         -Dgles2=disabled
+         -Dglvnd=disabled
+         -Dglx=disabled
+-        -Dllvm=disabled
++        ${_mesa_llvm_args}
+         -Dopengl=false
+-        -Dvideo-codecs=h264dec,h265dec,av1dec,vp9dec,jpegdec
++        "-Dvideo-codecs=${_mesa_video_codecs}"
+         -Dvulkan-drivers=
+         -Dplatforms=
+         -Dlibva:with_glx=no
+@@ -132,7 +184,7 @@
+     # Step 3: Reconfigure meson to build from patched source
+     # This ensures the build system uses the modified source files
+     "${CMAKE_COMMAND}" -E env
+-      "LDFLAGS=-Wl,-rpath='$$ORIGIN'"
++      "LDFLAGS=-Wl,-rpath='$$ORIGIN:$$ORIGIN/../../llvm/lib'"
+       "CC=${_meson_cc}"
+       "CXX=${_meson_cxx}"
+       --
+@@ -154,9 +206,9 @@
+         -Dgles2=disabled
+         -Dglvnd=disabled
+         -Dglx=disabled
+-        -Dllvm=disabled
++        ${_mesa_llvm_args}
+         -Dopengl=false
+-        -Dvideo-codecs=h264dec,h265dec,av1dec,vp9dec,jpegdec
++        "-Dvideo-codecs=${_mesa_video_codecs}"
+         -Dvulkan-drivers=
+         -Dplatforms=
+         -Dlibva:with_glx=no
+@@ -177,7 +229,6 @@
+       "${MESON_BUILD}" install
+   COMMAND
+     "${CMAKE_COMMAND}" -E env
+-      "PATCHELF=${PATCHELF}"
+       "THEROCK_SOURCE_DIR=${THEROCK_SOURCE_DIR}"
+       "Python3_EXECUTABLE=${Python3_EXECUTABLE}" --
+     "${CMAKE_CURRENT_SOURCE_DIR}/patch_install.sh" ${CMAKE_INSTALL_PREFIX}
