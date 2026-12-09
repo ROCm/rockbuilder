@@ -1,0 +1,123 @@
+From 64a064732403362f3bcb32df472a564d7f127833 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Sat, 29 Aug 2026 19:45:00 -0700
+Subject: [PATCH] torch: Preserve XNACK targets in
+ rocSHMEM builds
+
+PyTorch's rocSHMEM architecture allowlist contains
+base GPU names, so it drops qualified targets such
+as gfx90a:xnack+ even when the SDK supports them.
+
+Reason:
+- Explicit XNACK selections must survive rocSHMEM
+  target filtering rather than disabling support.
+- Some SDK archives contain separate xnack- and
+  xnack+ images for one base GPU architecture.
+- Other archives provide plain architectures or
+  legacy device code without offload metadata.
+
+Fix:
+- Check support using the base architecture and
+  preserve an explicit xnack- or xnack+ target.
+- Inspect archive offload metadata with the SDK's
+  llvm-objdump, supporting LLVM archive formats
+  through the tool rather than parsing containers.
+- Expand a plain target only when its archive
+  provides both xnack- and xnack+ images.
+- Preserve the plain target if metadata is absent
+  or inspection fails, including legacy SDKs.
+- Qualified targets use archive device code; skip
+  separate ASAN bitcode packaging for those targets.
+- Retain upstream's ASAN per-architecture packaging,
+  embedding, deduplication and missing-file warnings.
+- The December 8 nightly bdcc6be40635 already fixes
+  multi-architecture ASAN bitcode linking. This patch
+  only adds XNACK target handling to that baseline.
+- Plain gfx90a and gfx1100 SDK archives keep their
+  existing target selection and linking behavior.
+
+Testing:
+- Base series applies to nightly bb6a67499572.
+- Nine CMake target-selection cases pass, covering
+  explicit modes, dual variants and plain fallbacks.
+- Real SDK packaging emits one image per requested
+  base architecture and skips qualified targets.
+- Actual SDK gfx90a;gfx1100 selection is unchanged.
+- Upstream drops gfx90a:xnack+; this patch keeps it.
+- Full ASAN PyTorch linking/runtime is not tested.
+
+Tools used:
+- OpenAI: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ caffe2/CMakeLists.txt | 47 +++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 45 insertions(+), 2 deletions(-)
+
+diff --git a/caffe2/CMakeLists.txt b/caffe2/CMakeLists.txt
+index 5072f38..56e2baa 100644
+--- a/caffe2/CMakeLists.txt
++++ b/caffe2/CMakeLists.txt
+@@ -1520,10 +1520,49 @@ if(USE_ROCM)
+         endif()
+       endif()
+       set(_torch_rocshmem_build_arches)
++      set(_rocshmem_objdump_result 1)
++      get_target_property(
++          _rocshmem_archive roc::rocshmem IMPORTED_LOCATION)
++      if(NOT _rocshmem_archive)
++        get_target_property(
++            _rocshmem_archive
++            roc::rocshmem
++            IMPORTED_LOCATION_RELEASE)
++      endif()
++      find_program(
++          _rocshmem_llvm_objdump
++          NAMES llvm-objdump
++          HINTS "${ROCM_PATH}/lib/llvm/bin"
++          NO_CACHE)
++      if(_rocshmem_llvm_objdump AND EXISTS "${_rocshmem_archive}")
++        execute_process(
++            COMMAND
++              "${_rocshmem_llvm_objdump}"
++              --offloading
++              "${_rocshmem_archive}"
++            RESULT_VARIABLE _rocshmem_objdump_result
++            OUTPUT_VARIABLE _rocshmem_offload_metadata
++            ERROR_QUIET)
++      endif()
+       foreach(_arch ${PYTORCH_ROCM_ARCH})
+-        list(FIND ROCSHMEM_SUPPORTED_ARCH "${_arch}" _rocsmem_supported_idx)
++        string(REGEX REPLACE ":.*" "" _arch_base "${_arch}")
++        list(FIND ROCSHMEM_SUPPORTED_ARCH "${_arch_base}" _rocsmem_supported_idx)
+         if(NOT _rocsmem_supported_idx EQUAL -1)
+-          list(APPEND _torch_rocshmem_build_arches "${_arch}")
++          if(_arch MATCHES ":xnack[-+]$")
++            list(APPEND _torch_rocshmem_build_arches "${_arch}")
++          elseif(_rocshmem_objdump_result EQUAL 0
++              AND _rocshmem_offload_metadata
++                MATCHES "arch[ \t]+${_arch_base}:xnack-"
++              AND _rocshmem_offload_metadata
++                MATCHES "arch[ \t]+${_arch_base}:xnack\\+")
++            list(
++                APPEND
++                _torch_rocshmem_build_arches
++                "${_arch_base}:xnack-"
++                "${_arch_base}:xnack+")
++          else()
++            list(APPEND _torch_rocshmem_build_arches "${_arch}")
++          endif()
+         endif()
+       endforeach()
+       if(_torch_rocshmem_build_arches)
+@@ -1572,6 +1611,10 @@ if(USE_ROCM)
+           set(_rocshmem_bc_arches)
+           set(_rocshmem_bc_files)
+           foreach(_arch ${_torch_rocshmem_build_arches})
++            # Qualified XNACK targets use device code from the SDK archive.
++            if(_arch MATCHES ":xnack[-+]$")
++              continue()
++            endif()
+             if(_arch IN_LIST _rocshmem_bc_arches)
+               continue()
+             endif()
