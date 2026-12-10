@@ -1,65 +1,49 @@
 From edac1d88db40c77ae97627f42471258c410b2200 Mon Sep 17 00:00:00 2001
 From: Mika Laitio <mika.laitio@amd.com>
 Date: Wed, 2 Dec 2026 18:41:53 -0800
-Subject: [PATCH] Package MLIR Python development files
- for FlyDSL
+Subject: [PATCH] compiler: Package MLIR Python development files
 
-- Include the MLIR aggregate objects, Python
-  packages and extension sources in the SDK
-  development artifact so FlyDSL can build
-  against the SDK.
-- Enable MLIR aggregate object installation in
-  the compiler pre-hook. Main previously forced
-  it OFF, leaving the packaged SDK unable to
-  build FlyDSL's Python C API library.
-- Force ON so existing build directories with
-  cached OFF values also install the objects.
+FlyDSL could not build against the SDK because MLIR
+aggregate objects, Python packages and extension sources were excluded.
+TheRock now loads compiler defaults from an LLVM cache and stages named
+LLVM distributions, so the old pre-hook and forwarding hunks no longer
+matched the compiler configuration.
 
-Rockbuilder forced MLIR Python bindings ON through
-an amd-llvm override instead of an SDK default.
+Keep a normal top-level bindings option and enable aggregate object
+installation after the compiler cache runs. Include the Python targets
+in the development distribution and package all referenced SDK files.
 
-Reason:
-- FlyDSL needs the SDK MLIR Python development files.
-- An unconditional caller override prevents normal
-  CMake cache configuration from disabling bindings.
+Details:
+- FlyDSL's Python C API library needs installed MLIR aggregate objects.
+- The compiler cache disables these objects for stock SDK packaging.
+- The pre-hook must replace that cached OFF value after the cache loads.
+- An unconditional caller override prevents disabling Python bindings.
+- Selective installation must include Python modules and source exports.
 
 Fix:
-- Declare MLIR_ENABLE_BINDINGS_PYTHON as a public
-  compiler cache option, default ON for non-Windows
-  hosts and OFF for Windows as before.
-- Forward the option into the amd-llvm subproject.
-- Preserve explicit OFF and existing cache values.
-- Keep amd-llvm_CMAKE_ARGS as the final override.
-- Existing build trees may retain the old forced
-  ON compiler override. Clear that legacy entry
-  once with -Uamd-llvm_CMAKE_ARGS if switching
-  control to the new top-level cache option.
-- Keep SDK development-file packaging in this patch.
-
-Testing:
-- All three complete outer patch series apply cleanly.
-- Isolated CMake default/ON/OFF/cache-toggle tests
-  cover forwarding and compiler-specific overrides.
-- Windows defaults OFF and accepts explicit ON.
-- No compiler rebuild or runtime change performed.
-
-Tools used:
-- OpenAI: GPT-6
+- Default MLIR_ENABLE_BINDINGS_PYTHON ON outside Windows and OFF on it.
+- Preserve explicit OFF, existing cache values and the final compiler
+  override through amd-llvm_CMAKE_ARGS.
+- Forward the option through the current amd-llvm declaration.
+- Force MLIR aggregate object installation ON in the compiler pre-hook.
+- Add MLIRPythonModules and mlir-python-sources to the dev distribution.
+- Include aggregate objects, Python packages and extension sources in
+  the SDK development artifact.
 
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
- compiler/CMakeLists.txt          | 6 ++++++
- compiler/artifact-amd-llvm.toml  | 8 ++++----
- compiler/pre_hook_amd-llvm.cmake | 8 ++++----
- 3 files changed, 14 insertions(+), 8 deletions(-)
+ compiler/CMakeLists.txt          |  6 ++++++
+ compiler/artifact-amd-llvm.toml  |  8 ++++----
+ compiler/pre_hook_amd-llvm.cmake | 12 ++++++++++++
+ 3 files changed, 22 insertions(+), 4 deletions(-)
 
 diff --git a/compiler/CMakeLists.txt b/compiler/CMakeLists.txt
-index 458b212..b6473e0 100644
+index ccf1354..38c6b07 100644
 --- a/compiler/CMakeLists.txt
 +++ b/compiler/CMakeLists.txt
 @@ -2,6 +2,11 @@
  # SPDX-License-Identifier: MIT
- 
+
  if(THEROCK_ENABLE_COMPILER)
 +  option(MLIR_ENABLE_BINDINGS_PYTHON
 +    "Build MLIR Python bindings in the SDK"
@@ -69,16 +53,16 @@ index 458b212..b6473e0 100644
    if(NOT DEFINED THEROCK_BUILD_COMGR_TESTS)
      # Driver builds only need the comgr DLL and PDB
      if(WIN32 AND THEROCK_FLAG_WINDOWS_DRIVER_BUILD)
-@@ -151,6 +156,7 @@ if(THEROCK_ENABLE_COMPILER)
- 
-       # Features
-       -DLLVM_INCLUDE_TESTS=${THEROCK_ENABLE_LLVM_TESTS}
+@@ -205,6 +210,7 @@ if(THEROCK_ENABLE_COMPILER)
+       lib/llvm/bin
+     CMAKE_ARGS
+       ${_amd_llvm_cmake_args}
 +      -DMLIR_ENABLE_BINDINGS_PYTHON=${MLIR_ENABLE_BINDINGS_PYTHON}
-       -DTHEROCK_BUILD_COMGR_TESTS=${THEROCK_BUILD_COMGR_TESTS}
-       -DUSE_NEW_HOSTCALL_IMPL=${THEROCK_USE_NEW_HOSTCALL_IMPL}
-       -DLLVM_ENABLE_ZLIB=FORCE_ON
+
+       # TheRock-only / not owned by the cache.
+       # Note that if LLVM_SMREV_REPO and LLVM_FORCE_VC_REVISION are empty,
 diff --git a/compiler/artifact-amd-llvm.toml b/compiler/artifact-amd-llvm.toml
-index 678e957..2bdc3f1 100644
+index 3653933..c481794 100644
 --- a/compiler/artifact-amd-llvm.toml
 +++ b/compiler/artifact-amd-llvm.toml
 @@ -1,9 +1,5 @@
@@ -91,7 +75,7 @@ index 678e957..2bdc3f1 100644
    # Various docs or utilities we don't care about.
    "lib/llvm/share/clang-doc/**",
    "lib/llvm/share/clang/**",
-@@ -39,6 +35,10 @@ exclude = [
+@@ -40,6 +36,10 @@ exclude = [
  [components.dev."compiler/amd-llvm/stage"]
  include = [
    "lib/llvm/share/libc++/**",
@@ -103,21 +87,25 @@ index 678e957..2bdc3f1 100644
  exclude = [
    "lib/llvm/lib/clang/**",
 diff --git a/compiler/pre_hook_amd-llvm.cmake b/compiler/pre_hook_amd-llvm.cmake
-index 411e4b5..3e6db7e 100644
+index 85b544c..7141121 100644
 --- a/compiler/pre_hook_amd-llvm.cmake
 +++ b/compiler/pre_hook_amd-llvm.cmake
-@@ -34,10 +34,10 @@ else()
-   #    a different header path is taken.
-   set(LLVM_ENABLE_PROJECTS "clang;lld;clang-tools-extra;flang;mlir" CACHE STRING "Enable LLVM projects" FORCE)
-   set(LLVM_ENABLE_RUNTIMES "compiler-rt;libunwind;libcxx;libcxxabi;openmp;offload" CACHE STRING "Enabled runtimes" FORCE)
--  # Now that the CIR build is default on, mlir objects get installed and exported in clang config.
--  # TheRock explictly excludes llvm objects in artifact-amd-llvm.toml, which causes a failure
--  # when the clang config is used as those files are not present. Disable their install.
--  set(MLIR_INSTALL_AGGREGATE_OBJECTS OFF CACHE BOOL "Disable installation of MLIR aggregate object libraries" FORCE)
-+  # FlyDSL needs MLIR aggregate objects to build its Python C API library.
-+  # artifact-amd-llvm.toml packages these objects in the SDK development artifact.
-+  # Force ON to update build directories previously configured with this disabled.
+@@ -21,6 +21,18 @@
+ set(BUILD_SHARED_LIBS OFF)
+
+ if(NOT WIN32)
++  # The compiler cache disables these objects because stock artifacts omit them.
++  # FlyDSL needs them, and artifact-amd-llvm.toml includes them in this SDK.
 +  set(MLIR_INSTALL_AGGREGATE_OBJECTS ON CACHE BOOL "Install MLIR aggregate object libraries for FlyDSL" FORCE)
-   if("offload" IN_LIST LLVM_ENABLE_RUNTIMES)
-     set(OPENMP_ENABLE_LIBOMPTARGET ON)
-     set(LIBOMPTARGET_BUILD_DEVICE_FORTRT ON)
++
++  # Selective LLVM staging must install Python targets as well as the exports
++  # that reference them. The compiler cache initializes this list before the hook.
++  if(MLIR_ENABLE_BINDINGS_PYTHON)
++    set_property(CACHE LLVM_dev_DISTRIBUTION_COMPONENTS APPEND PROPERTY VALUE
++      MLIRPythonModules
++      mlir-python-sources)
++  endif()
++
+   # Hosts whose C long double is already IEEE-754 binary128 (ppc64le,
+   # riscv64, aarch64) do not need libquadmath: flang-rt folds the F128 entry points
+   # into libflang_rt.runtime instead of building libflang_rt.quadmath.
