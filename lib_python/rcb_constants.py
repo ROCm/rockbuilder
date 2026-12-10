@@ -88,10 +88,11 @@ RCB__CFG__THEROCK_SANITIZER_VALUES = (
 RCB__APPS_CFG__SECTION_APPS                  = "apps"
 RCB__APPS_CFG__KEY__APP_LIST                 = "app_list"
 
-RCB__THEROCK_DEFAULT_CONFIG                  = "therock_10_2"
-RCB__THEROCK_CONFIGS = (
-    RCB__THEROCK_DEFAULT_CONFIG,
-    "therock_dev",
+RCB__THEROCK_APP_NAME                        = "therock"
+RCB__THEROCK_CFG_FILE_PATTERN                = f"{RCB__THEROCK_APP_NAME}*{RCB__APP_CFG_FILE_SUFFIX}"
+RCB__THEROCK_DEV_BASENAME                    = "therock_dev"
+RCB__THEROCK_PATCHES_ROOT_DIR = (
+    RCB__CHANGES_ROOT_DIR / RCB__APP_PATCHES_DIR_BASENAME / RCB__THEROCK_APP_NAME
 )
 
 

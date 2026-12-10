@@ -170,28 +170,24 @@ class TheRockInstallPathTest(unittest.TestCase):
 
 
 class ConfigSelectionTest(unittest.TestCase):
-    def test_therock_variants_share_name_and_use_separate_patches(self):
-        expected_values = {
-            "therock_10_0": ("release/therock-10.0", "release_10_0"),
-            "therock_10_2": ("release/therock-10.2", "release_10_2"),
-            "therock_dev": ("main", "main"),
-        }
-        for config_name, expected in expected_values.items():
-            config = configparser.ConfigParser()
-            config.read(
-                rcb_const.RCB__ROOT_DIR
-                / "apps"
-                / f"{config_name}.cfg"
-            )
-            section = rcb_const.RCB__APP_CFG__SECTION_APP_INFO
-            self.assertEqual(config.get(section, "APP_NAME"), "therock")
-            self.assertEqual(
-                (
-                    config.get(section, "APP_VERSION"),
-                    config.get(section, "PATCH_DIR"),
-                ),
-                expected,
-            )
+    def test_therock_configs_declare_provider_and_existing_patches(self):
+        apps_dir = rcb_const.RCB__ROOT_DIR / rcb_const.RCB__APP_CFG_DEFAULT_DIR_BASENAME
+        config_paths = sorted(apps_dir.glob(rcb_const.RCB__THEROCK_CFG_FILE_PATTERN))
+        self.assertTrue(config_paths)
+        for config_path in config_paths:
+            with self.subTest(config=config_path.name):
+                config = configparser.ConfigParser()
+                config.read(config_path)
+                section = rcb_const.RCB__APP_CFG__SECTION_APP_INFO
+                self.assertEqual(
+                    config.get(section, rcb_const.RCB__APP_CFG__KEY__APP_NAME), rcb_const.RCB__THEROCK_APP_NAME
+                )
+                self.assertEqual(config.get(section, rcb_const.RCB__APP_CFG__KEY__PROP_PROVIDES_ROCM_SDK), "YES")
+                version = config.get(section, rcb_const.RCB__APP_CFG__KEY__APP_VERSION)
+                patch_dir = config.get(section, rcb_const.RCB__APP_CFG__KEY__PATCH_DIR)
+                self.assertTrue(version)
+                self.assertTrue(patch_dir)
+                self.assertTrue((rcb_const.RCB__THEROCK_PATCHES_ROOT_DIR / patch_dir).is_dir())
 
     def test_parse_config_values_accepts_sequences_and_scalars(self):
         self.assertEqual(
@@ -238,7 +234,7 @@ class ConfigSelectionTest(unittest.TestCase):
             ):
                 config_reader = RCBConfigReader(
                     temp_path,
-                    temp_path / "build",
+                    temp_path / rcb_const.RCB__APP_BUILD_DIR_BASENAME,
                 )
 
             self.assertEqual(
@@ -270,7 +266,7 @@ class ConfigSelectionTest(unittest.TestCase):
             ):
                 config_reader = RCBConfigReader(
                     temp_path,
-                    temp_path / "build",
+                    temp_path / rcb_const.RCB__APP_BUILD_DIR_BASENAME,
                 )
 
             self.assertEqual(
@@ -398,8 +394,11 @@ class ConfigStampInvalidationTest(unittest.TestCase):
             ]
             phase_stamps = []
             init_stamps = []
-            for config_name in rcb_const.RCB__THEROCK_CONFIGS:
-                build_dir = temp_path / "build" / "sdks" / config_name
+            for config_name in rockbuilder_cfg.discover_therock_build_configs():
+                workspace = (
+                    temp_path / rcb_const.RCB__APP_BUILD_DIR_BASENAME / rcb_const.RCB__SDK_WORKSPACE_DIR_BASENAME
+                )
+                build_dir = workspace / config_name
                 build_dir.mkdir(parents=True)
                 phase_stamps.extend(
                     build_dir / f"{phase_name}.done"
@@ -414,7 +413,7 @@ class ConfigStampInvalidationTest(unittest.TestCase):
 
             self.save_gpu_selection(
                 config_path,
-                temp_path / "build",
+                temp_path / rcb_const.RCB__APP_BUILD_DIR_BASENAME,
                 "gfx1100",
             )
 
@@ -431,7 +430,9 @@ class ConfigStampInvalidationTest(unittest.TestCase):
             )
             checkout_stamp = (
                 temp_path
-                / "build/sdks/therock_dev"
+                / rcb_const.RCB__APP_BUILD_DIR_BASENAME
+                / rcb_const.RCB__SDK_WORKSPACE_DIR_BASENAME
+                / rcb_const.RCB__THEROCK_DEV_BASENAME
                 / f"{rcb_const.RCB__APP_CFG__KEY__CMD_CHECKOUT}.done"
             )
             checkout_stamp.parent.mkdir(parents=True)
@@ -439,7 +440,7 @@ class ConfigStampInvalidationTest(unittest.TestCase):
 
             self.save_gpu_selection(
                 config_path,
-                temp_path / "build",
+                temp_path / rcb_const.RCB__APP_BUILD_DIR_BASENAME,
                 "gfx90a",
             )
 
@@ -462,41 +463,36 @@ class UiManagerRestoreTest(unittest.TestCase):
         self,
         unused_installs,
     ):
-        configs = ("therock_10_0", "therock_10_2", "therock_dev")
-        with mock.patch.object(rcb_const, "RCB__THEROCK_CONFIGS", configs):
-            ui_manager = rockbuilder_cfg.UiManager(
-                FakeScreen(), make_config("")
-            )
+        configs = rockbuilder_cfg.discover_therock_build_configs()
+        self.assertTrue(configs)
+        ui_manager = rockbuilder_cfg.UiManager(FakeScreen(), make_config(""))
         build_items = [
-            item
-            for item in ui_manager.sdk_list.item_list
-            if item.get_key()
-            == rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG
+            item for item in ui_manager.sdk_list.item_list
+            if item.get_key() == rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG
         ]
-
-        self.assertEqual(
-            [item.get_value() for item in build_items], list(configs)
-        )
-        self.assertTrue(
-            build_items[0].get_name().startswith("Build ROCm SDK 10.0.0: ")
-        )
-        self.assertTrue(
-            build_items[0].get_name().endswith("/rocm_10_0_0")
-        )
-        self.assertTrue(
-            build_items[1].get_name().startswith("Build ROCm SDK 10.2.0: ")
-        )
-        self.assertTrue(
-            build_items[1].get_name().endswith("/rocm_10_2_0")
-        )
-        self.assertTrue(
-            build_items[2].get_name().startswith("Build ROCm SDK latest dev: ")
-        )
-        self.assertTrue(
-            build_items[2].get_name().endswith(
-                "/rocm_dev_<version>_<git_hash>"
-            )
-        )
+        self.assertEqual([item.get_value() for item in build_items], configs)
+        for item in build_items:
+            with self.subTest(config=item.get_value()):
+                path = rcb_const.RCB__ROOT_DIR / rcb_const.RCB__APP_CFG_DEFAULT_DIR_BASENAME / f"{item.get_value()}.cfg"
+                config = configparser.ConfigParser()
+                config.read(path)
+                section = rcb_const.RCB__APP_CFG__SECTION_APP_INFO
+                version = config.get(section, rcb_const.RCB__APP_CFG__KEY__APP_VERSION)
+                basename = config.get(
+                    section, rcb_const.RCB__APP_CFG__KEY__ROCM_SDK_INSTALL_DIR_BASENAME, fallback=None
+                )
+                label = item.get_name()
+                self.assertTrue(label.startswith("Build ROCm SDK "))
+                display_path = (Path(rcb_const.RCB__APP_CFG_DEFAULT_DIR_BASENAME) / path.name).as_posix()
+                self.assertTrue(label.endswith(f"({display_path})"))
+                if version == "main":
+                    self.assertTrue(label.startswith("Build ROCm SDK latest dev"))
+                elif basename and basename.startswith("rocm_"):
+                    displayed_version = basename.removeprefix("rocm_").replace("_", ".")
+                    self.assertTrue(label.startswith(f"Build ROCm SDK {displayed_version}: "))
+                if basename:
+                    display_name = basename.replace("{rocm_version}", "<version>").replace("{git_hash}", "<git_hash>")
+                    self.assertTrue(label.endswith(f"/{display_name} ({display_path})"))
 
     @mock.patch(
         "rockbuilder_cfg.discover_rocm_sdk_installs",
@@ -635,9 +631,12 @@ class UiManagerRestoreTest(unittest.TestCase):
         self,
         local_sdk,
     ):
+        configs = rockbuilder_cfg.discover_therock_build_configs()
+        self.assertTrue(configs)
+        config_name = configs[0]
         config = make_config(
             "[rocm_sdk]\n"
-            "rocm_sdk_build_config = ['therock_10_2']\n"
+            f"rocm_sdk_build_config = [{config_name!r}]\n"
         )
 
         ui_manager = rockbuilder_cfg.UiManager(FakeScreen(), config)
@@ -647,7 +646,7 @@ class UiManagerRestoreTest(unittest.TestCase):
             selected_sdk.get_key(),
             rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG,
         )
-        self.assertEqual(selected_sdk.get_value(), "therock_10_2")
+        self.assertEqual(selected_sdk.get_value(), config_name)
 
     @mock.patch(
         "rockbuilder_cfg.discover_rocm_sdk_installs",
@@ -1065,9 +1064,8 @@ class WizardNavigationTest(unittest.TestCase):
         unused_installs,
     ):
         screen = FakeScreen(
-            [
-                curses.KEY_DOWN,
-                curses.KEY_DOWN,
+            [curses.KEY_DOWN] * len(rockbuilder_cfg.discover_therock_build_configs())
+            + [
                 ord(" "),
                 ord("f"),
                 ord("c"),
