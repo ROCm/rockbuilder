@@ -1,12 +1,28 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Mika Laitio <mika.laitio@amd.com>
 Date: Sat, 05 Dec 2026 19:10:13 -0800
-Subject: [PATCH] amd-mesa: Forward dependency pkg-config directories
+Subject: [PATCH] amd-mesa: Forward dependency
+ pkg-config directories
 
-Meson only receives the hard-coded libdrm path,
-ignoring other declared TheRock dependencies.
+TheRock makes its bundled dependencies available to
+CMake subprojects, but Mesa is configured by separate
+Meson commands. Those commands received only a
+hard-coded libdrm pkg-config directory, so they could
+not reliably discover other dependencies already
+supplied by TheRock. In particular, enabling RadeonSI
+graphics and compute support requires libelf, and Meson
+could fail to find it despite the bundled dependency
+being available.
 
-Reason:
+Pass all declared dependency pkg-config directories to
+both Meson setup phases through
+THEROCK_PKG_CONFIG_DIRS. Keep the existing libdrm path
+as a fallback, remove duplicate directories, and pass
+the result in Meson's expected list format. This makes
+the bundled dependency paths available when Meson
+performs its own library discovery.
+
+Details:
 - CMake dependency-provider search prefixes do
   not propagate into external Meson commands.
 
@@ -16,17 +32,6 @@ Fix:
   libdrm path as a fallback.
 - Deduplicate directories and serialize them
   as Meson's comma-separated path array.
-- This plumbing is independent of codec choices.
-
-Testing:
-- Isolated CMake configuration passes.
-- Both generated Meson commands receive the
-  supplied dependency search directories.
-- SDK pkg-config resolves libelf and libdrm.
-- Split patch series reproduces the source.
-
-Tools used:
-- OpenAI: GPT-6
 
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
