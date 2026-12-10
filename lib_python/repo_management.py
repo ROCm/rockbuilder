@@ -459,6 +459,74 @@ class RockProjectRepo:
             return relative_paths
         return [repo_path / p for p in relative_paths]
 
+    def recover_submodules_if_empty_and_index_missing(self, repo_path: Path) -> int:
+        """Restore interrupted clones and return 0 on success or 1 on failure.
+
+        Only restore missing-index, empty worktrees. Existing indexes and files
+        may contain intentional changes. Report errors without propagating them.
+        """
+        ret = 0
+        try:
+            repo_path = Path(repo_path)
+            modules_file = repo_path / ".gitmodules"
+            if modules_file.is_file():
+                result = subprocess.run(
+                    ["git", "config", "--null", "--file", str(modules_file),
+                     "--get-regexp", r"^submodule\..*\.path$"],
+                    cwd=repo_path, capture_output=True, text=True,
+                )
+                if result.returncode not in (0, 1):
+                    print(f"Could not read submodules in {repo_path}: {result.stderr.strip()}")
+                    ret = 1
+                else:
+                    for record in result.stdout.split("\0"):
+                        if not record:
+                            continue
+                        relative_path = record.split("\n", 1)[1]
+                        submodule_path = repo_path / relative_path
+                        resolved_path = submodule_path.resolve()
+                        if resolved_path == repo_path.resolve() or not resolved_path.is_relative_to(repo_path.resolve()):
+                            print(f"Submodule path escapes its repository: {submodule_path}")
+                            ret = 1
+                        elif (submodule_path / ".git").exists():
+                            index_output = subprocess.check_output(
+                                ["git", "rev-parse", "--git-path", "index"], cwd=submodule_path, text=True,
+                            ).strip()
+                            index_path = Path(index_output)
+                            if not index_path.is_absolute():
+                                index_path = submodule_path / index_path
+                            if not index_path.exists():
+                                if any(entry.name != ".git" for entry in submodule_path.iterdir()):
+                                    print(
+                                        f"Incomplete submodule checkout {submodule_path} has no index but contains files; "
+                                        "inspect it manually to preserve local changes"
+                                    )
+                                    ret = 1
+                                elif index_path.with_name(index_path.name + ".lock").exists():
+                                    print(f"Incomplete submodule checkout has a Git index lock: {submodule_path}")
+                                    ret = 1
+                                elif self._get_in_progress_git_operation(submodule_path) is not None:
+                                    print(f"Incomplete submodule checkout has an unfinished Git operation: {submodule_path}")
+                                    ret = 1
+                                else:
+                                    print(f"Restoring interrupted submodule checkout: {submodule_path}")
+                                    self.exec(
+                                        ["git", "restore", "--source=HEAD", "--staged", "--worktree", "--", "."],
+                                        cwd=submodule_path,
+                                    )
+                                    if not index_path.exists():
+                                        print(f"Submodule recovery did not create its index: {submodule_path}")
+                                        ret = 1
+                            if ret == 0:
+                                ret = self.recover_submodules_if_empty_and_index_missing(submodule_path)
+                        # Uninitialized optional submodules are intentionally left alone.
+                        if ret != 0:
+                            break
+        except Exception as error:
+            print(f"Submodule checkout recovery failed in {repo_path}: {error}")
+            ret = 1
+        return ret
+
     def list_status(self, repo_path: Path) -> list[tuple[str, str]]:
         """Gets the status as a list of (status_type, relative_path)."""
         raw_output = subprocess.check_output(

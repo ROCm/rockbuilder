@@ -609,6 +609,9 @@ class RockProjectBuilder(configparser.ConfigParser):
             res = self._is_cmd_phase_exec_required(phase_name, cmd_init_force_exec, cmd_any_force_exec)
             if res:
                 res = self.app_repo.do_checkout(repo_fetch_depth=self.repo_depth, repo_fetch_tags=self.repo_tags)
+                if res:
+                    # Convert the recovery exit code to the builder's Boolean success convention.
+                    res = self.app_repo.recover_submodules_if_empty_and_index_missing(self.app_src_dir_path) == 0
                 self._set_cmd_phase_done_on_success(res, phase_name)
 
     def hipify(self, cmd_init_force_exec:bool, cmd_any_force_exec:bool):
