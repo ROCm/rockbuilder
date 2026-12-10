@@ -28,7 +28,7 @@ THEROCK_BUILD_HASH = "3" * 40
 
 class BuildOptionConfigTest(unittest.TestCase):
     def test_torch_config_files_use_torch_prefix(self):
-        apps_dir = REPOSITORY_ROOT / "apps"
+        apps_dir = REPOSITORY_ROOT / rcb_const.RCB__APP_CFG_DEFAULT_DIR_BASENAME
         old_config_paths = sorted(apps_dir.glob("pytorch*"))
         self.assertEqual(old_config_paths, [])
         old_amd_paths = sorted(apps_dir.glob("torch*amd*"))
@@ -98,7 +98,7 @@ class BuildOptionConfigTest(unittest.TestCase):
             ):
                 config_reader = RCBConfigReader(
                     temp_path,
-                    temp_path / "build",
+                    temp_path / rcb_const.RCB__APP_BUILD_DIR_BASENAME,
                 )
 
         self.assertEqual(
@@ -126,7 +126,7 @@ class BuildOptionConfigTest(unittest.TestCase):
             ):
                 config_reader = RCBConfigReader(
                     temp_path,
-                    temp_path / "build",
+                    temp_path / rcb_const.RCB__APP_BUILD_DIR_BASENAME,
                 )
 
         self.assertEqual(
@@ -275,7 +275,7 @@ class BuildOptionConfigTest(unittest.TestCase):
         for config_name in config_names:
             with self.subTest(config_name=config_name):
                 config = configparser.ConfigParser()
-                config.read(REPOSITORY_ROOT / "apps" / config_name)
+                config.read(REPOSITORY_ROOT / rcb_const.RCB__APP_CFG_DEFAULT_DIR_BASENAME / config_name)
                 command = config.get(
                     rcb_const.RCB__APP_CFG__SECTION_APP_INFO,
                     rcb_const.RCB__APP_CFG__KEY__CMD_CMAKE_CONFIG,
@@ -294,15 +294,13 @@ class BuildOptionConfigTest(unittest.TestCase):
                 )
 
     def test_therock_passes_sanitizer_as_config_parameter(self):
-        config_names = [
-            "therock_10_0.cfg",
-            "therock_dev.cfg",
-        ]
+        config_names = [f"{name}.cfg" for name in rockbuilder_cfg.discover_therock_build_configs()]
+        self.assertTrue(config_names)
 
         for config_name in config_names:
             with self.subTest(config_name=config_name):
                 config = configparser.ConfigParser()
-                config.read(REPOSITORY_ROOT / "apps" / config_name)
+                config.read(REPOSITORY_ROOT / rcb_const.RCB__APP_CFG_DEFAULT_DIR_BASENAME / config_name)
                 command = config.get(
                     rcb_const.RCB__APP_CFG__SECTION_APP_INFO,
                     rcb_const.RCB__APP_CFG__KEY__CMD_CONFIG,
@@ -315,17 +313,16 @@ class BuildOptionConfigTest(unittest.TestCase):
                 )
 
     def test_therock_patches_register_gfx906_xnack_and_asan(self):
-        patch_paths = [
-            REPOSITORY_ROOT
-            / "changes/patches/therock/main/therock/base"
-            / "0003-enable-gfx90a-xnack-and-asan-build-options.patch",
-            REPOSITORY_ROOT
-            / "changes/patches/therock/release_10_0/therock/base"
-            / "0003-enable-gfx90a-xnack-and-asan-build-options.patch",
-            REPOSITORY_ROOT
-            / "changes/patches/therock/release_10_2/therock/base"
-            / "0003-enable-gfx90a-xnack-and-asan-build-options.patch",
-        ]
+        patch_paths = []
+        for name in rockbuilder_cfg.discover_therock_build_configs():
+            config = configparser.ConfigParser()
+            config.read(REPOSITORY_ROOT / rcb_const.RCB__APP_CFG_DEFAULT_DIR_BASENAME / f"{name}.cfg")
+            patch_dir = config.get(rcb_const.RCB__APP_CFG__SECTION_APP_INFO, rcb_const.RCB__APP_CFG__KEY__PATCH_DIR)
+            patch_paths.append(
+                rcb_const.RCB__THEROCK_PATCHES_ROOT_DIR / patch_dir / rcb_const.RCB__THEROCK_APP_NAME / "base"
+                / "0003-enable-gfx90a-xnack-and-asan-build-options.patch"
+            )
+        self.assertTrue(patch_paths)
 
         for patch_path in patch_paths:
             with self.subTest(patch_path=patch_path):
@@ -479,7 +476,7 @@ class TheRockSanitizerCommandTest(unittest.TestCase):
             cmake_cmd = [
                 "cmake",
                 "-B",
-                "build",
+                rcb_const.RCB__APP_BUILD_DIR_BASENAME,
                 "-GNinja",
                 "-DTHEROCK_AMDGPU_FAMILIES=gfx90a;gfx1100",
                 ".",
@@ -501,7 +498,7 @@ class TheRockSanitizerCommandTest(unittest.TestCase):
                 "1.0",
             )
             self.assertEqual(
-                config.get("therock", "config").splitlines(),
+                config.get(rcb_const.RCB__THEROCK_APP_NAME, "config").splitlines(),
                 [
                     "cmake -B build -GNinja",
                     "-DTHEROCK_AMDGPU_FAMILIES=gfx90a;gfx1100",
@@ -509,11 +506,11 @@ class TheRockSanitizerCommandTest(unittest.TestCase):
                 ],
             )
             self.assertEqual(
-                config.get("therock", "checkout_hash"),
+                config.get(rcb_const.RCB__THEROCK_APP_NAME, "checkout_hash"),
                 THEROCK_CHECKOUT_HASH,
             )
             self.assertEqual(
-                config.get("therock", "build_hash"),
+                config.get(rcb_const.RCB__THEROCK_APP_NAME, "build_hash"),
                 THEROCK_BUILD_HASH,
             )
             self.assertEqual(
@@ -566,7 +563,7 @@ class TheRockSanitizerCommandTest(unittest.TestCase):
             )
         configure_command = run.call_args_list[1].args[0]
         write_config_record.assert_called_once_with(
-            CONFIG_SCRIPT_PATH.parent / "build",
+            CONFIG_SCRIPT_PATH.parent / rcb_const.RCB__APP_BUILD_DIR_BASENAME,
             configure_command,
             ROCKBUILDER_HASH,
             "true",

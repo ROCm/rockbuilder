@@ -69,6 +69,39 @@ def discover_rocm_sdk_installs(home_dir=None):
     return installs
 
 
+def _therock_config_sort_key(name: str) -> tuple[int, tuple[int, ...], str]:
+    """Order numbered releases numerically, then other variants, then dev."""
+    parts = name.removeprefix(f"{rcb_const.RCB__THEROCK_APP_NAME}_").split("_")
+    if all(part.isdigit() for part in parts):
+        ret = (0, tuple(int(part) for part in parts), name)
+    else:
+        ret = (2 if name == rcb_const.RCB__THEROCK_DEV_BASENAME else 1, (), name)
+    return ret
+
+
+def discover_therock_build_configs(apps_dir: Path | None = None) -> list[str]:
+    """Find TheRock configurations explicitly marked as SDK providers.
+
+    Example:
+        Adding apps/therock_10_3.cfg with PROP_PROVIDES_ROCM_SDK=YES
+        makes therock_10_3 available without changing the selection UI.
+    """
+    if apps_dir is None:
+        apps_dir = rcb_const.RCB__ROOT_DIR / rcb_const.RCB__APP_CFG_DEFAULT_DIR_BASENAME
+    ret_arr = []
+    section = rcb_const.RCB__APP_CFG__SECTION_APP_INFO
+    for config_path in sorted(Path(apps_dir).glob(rcb_const.RCB__THEROCK_CFG_FILE_PATTERN)):
+        config = configparser.ConfigParser(allow_no_value=True, interpolation=None)
+        with config_path.open(encoding="utf-8") as config_file:
+            config.read_file(config_file)
+        app_name = config.get(section, rcb_const.RCB__APP_CFG__KEY__APP_NAME, fallback="")
+        provides_sdk = config.get(section, rcb_const.RCB__APP_CFG__KEY__PROP_PROVIDES_ROCM_SDK, fallback="")
+        if app_name == rcb_const.RCB__THEROCK_APP_NAME and (provides_sdk or "").strip().upper() == "YES":
+            ret_arr.append(config_path.stem)
+    ret_arr.sort(key=_therock_config_sort_key)
+    return ret_arr
+
+
 def parse_config_values(raw_value):
     """Parse a scalar or Python-style sequence from rockbuilder.cfg."""
     try:
@@ -110,7 +143,7 @@ def invalidate_therock_phase_stamps(build_root_dir=None):
         rcb_const.RCB__APP_CFG__KEY__CMD_CMAKE_INSTALL,
         rcb_const.RCB__APP_CFG__KEY__CMD_POST_INSTALL,
     ]
-    for config_name in rcb_const.RCB__THEROCK_CONFIGS:
+    for config_name in discover_therock_build_configs():
         therock_build_dir = Path(build_root_dir) / rcb_const.RCB__SDK_WORKSPACE_DIR_BASENAME / config_name
         for phase_name in phase_names:
             stamp_path = therock_build_dir / f"{phase_name}.done"
@@ -598,7 +631,7 @@ class SDKSelectionList(BaseSelectionList):
         build_config_key = (
             rcb_const.RCB__CFG__KEY__ROCM_SDK_BUILD_CONFIG
         )
-        for config_name in rcb_const.RCB__THEROCK_CONFIGS:
+        for config_name in discover_therock_build_configs():
             config_path = (
                 rcb_const.RCB__ROOT_DIR
                 / rcb_const.RCB__APP_CFG_DEFAULT_DIR_BASENAME
@@ -635,6 +668,8 @@ class SDKSelectionList(BaseSelectionList):
                     install_dir_basename=display_basename
                 )
                 label += f": {install_dir.as_posix()}"
+            config_display_path = Path(rcb_const.RCB__APP_CFG_DEFAULT_DIR_BASENAME) / config_path.name
+            label += f" ({config_display_path.as_posix()})"
             self.item_list.append(
                 SelectionItem(
                     label,
@@ -1058,13 +1093,14 @@ def show_config_ui():
 
 def process_therock_rocm_sdk_build(config_name):
     try:
-        if config_name not in rcb_const.RCB__THEROCK_CONFIGS:
+        if config_name not in discover_therock_build_configs():
             raise ValueError(
-                f"Unknown TheRock build configuration: {config_name}"
+                f"TheRock build configuration must exist and declare "
+                f"{rcb_const.RCB__APP_CFG__KEY__PROP_PROVIDES_ROCM_SDK}=YES: {config_name}"
             )
         fname_cfg = str(
             Path(rcb_const.RCB__APP_CFG_DEFAULT_DIR_BASENAME)
-            / f"{config_name}.cfg"
+            / f"{config_name}{rcb_const.RCB__APP_CFG_FILE_SUFFIX}"
         )
         therock_cmd_build = [sys.executable, "rockbuilder.py", fname_cfg]
         result = subprocess.run(therock_cmd_build)

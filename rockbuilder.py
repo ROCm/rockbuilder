@@ -780,9 +780,11 @@ def verify_rocm_sdk_install(rcb_cfg_reader, app_manager, rock_builder_home_dir):
             set_rocm_home_to_env_variables(rocm_home)
             return
     if build_config:
-        if build_config not in rcb_const.RCB__THEROCK_CONFIGS:
+        apps_dir = Path(rock_builder_home_dir) / rcb_const.RCB__APP_CFG_DEFAULT_DIR_BASENAME
+        if build_config not in rcb_cfg_writer.discover_therock_build_configs(apps_dir):
             raise ValueError(
-                f"Unknown TheRock build configuration: {build_config}"
+                f"TheRock build configuration must exist and declare "
+                f"{rcb_const.RCB__APP_CFG__KEY__PROP_PROVIDES_ROCM_SDK}=YES: {build_config}"
             )
         os.environ[
             rcb_const.RCB__ENV_VAR__ROCM_SDK_INSTALL_DIR
