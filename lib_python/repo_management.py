@@ -140,7 +140,8 @@ class RockProjectRepo:
                 result = subprocess.run(
                     exec_cmd,
                     cwd=exec_dir,
-                    shell=True,
+                    # Build configurations are executable input and require shell syntax.
+                    shell=True,  # nosec B602
                     capture_output=False,
                     text=True,
                 )
@@ -164,7 +165,8 @@ class RockProjectRepo:
             # capture_output=False --> can print output only during build time
             # result = subprocess.run(exec_cmd, shell=True, capture_output=True, text=True)
             result = subprocess.run(
-                [batch_file], shell=True, capture_output=False, text=True
+                # Execute the batch script generated from the selected build configuration.
+                [batch_file], shell=True, capture_output=False, text=True,  # nosec B602
             )
             if result.returncode == 0:
                 if result.stdout:
@@ -218,7 +220,8 @@ class RockProjectRepo:
             result = subprocess.run(
                 command,
                 cwd=repo_path,
-                shell=True,
+                # Only fixed Git cleanup commands from the reset callback reach this helper.
+                shell=True,  # nosec B602
                 check=True,         # CalledProcessError if the command fails
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
