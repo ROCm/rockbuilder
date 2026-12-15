@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Mon, 14 Dec 2026 23:03:42 -0800
+Subject: [PATCH] Enable HIP in rocprofiler-systems timemory
+
+TheRock configures rocprofiler-systems with
+TIMEMORY_USE_HIP=OFF, leaving timemory HIP
+support disabled in the SDK build.
+
+- Pass TIMEMORY_USE_HIP=ON to the
+  rocprofiler-systems subproject configure.
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ profiler/CMakeLists.txt | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/profiler/CMakeLists.txt b/profiler/CMakeLists.txt
+index 830a5e622c..441fd1b556 100644
+--- a/profiler/CMakeLists.txt
++++ b/profiler/CMakeLists.txt
+@@ -484,6 +484,7 @@
+     BACKGROUND_BUILD
+     CMAKE_ARGS
+       -DHIP_PLATFORM=amd
++      -DTIMEMORY_USE_HIP=ON
+       -DROCPROFSYS_BUILD_LIBIBERTY="${_rocprofsys_build_libiberty}"
+       -DROCPROFSYS_BUILD_ELFUTILS="${_rocprofsys_build_elfutils}"
+       -DROCPROFSYS_BUILD_DYNINST=ON
