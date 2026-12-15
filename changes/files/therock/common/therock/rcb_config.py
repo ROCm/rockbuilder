@@ -146,7 +146,6 @@ def main(sanitizer=None, rockbuilder_hash=None, rockbuilder_dirty=None):
         "-GNinja",
     ]
     cmake_cmd.append("-DTHEROCK_VERBOSE=1")
-    cmake_cmd.append("-DTHEROCK_ENABLE_ROCPROFSYS=0")
     if sanitizer is not None:
         sanitizer = sanitizer.strip().upper()
     if sanitizer in {"ASAN", "HOST_ASAN"}:
