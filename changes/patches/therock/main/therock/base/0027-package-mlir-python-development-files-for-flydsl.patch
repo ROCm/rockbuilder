@@ -1,49 +1,68 @@
-From edac1d88db40c77ae97627f42471258c410b2200 Mon Sep 17 00:00:00 2001
+From d953468e4295f492d9a99ade9cd7fd1aa8c04a7c Mon Sep 17 00:00:00 2001
 From: Mika Laitio <mika.laitio@amd.com>
-Date: Wed, 2 Dec 2026 18:41:53 -0800
-Subject: [PATCH] compiler: Package MLIR Python development files
+Date: Tue, 15 Dec 2026 11:56:53 -0800
+Subject: [PATCH] package MLIR Python development files
+ for FlyDSL
 
-FlyDSL could not build against the SDK because MLIR
-aggregate objects, Python packages and extension sources were excluded.
-TheRock now loads compiler defaults from an LLVM cache and stages named
-LLVM distributions, so the old pre-hook and forwarding hunks no longer
-matched the compiler configuration.
+FlyDSL cannot build against the TheRock SDK when
+MLIR aggregate objects, Python packages, and
+extension sources are excluded.
 
-Keep a normal top-level bindings option and enable aggregate object
-installation after the compiler cache runs. Include the Python targets
-in the development distribution and package all referenced SDK files.
-
-Details:
-- FlyDSL's Python C API library needs installed MLIR aggregate objects.
-- The compiler cache disables these objects for stock SDK packaging.
-- The pre-hook must replace that cached OFF value after the cache loads.
-- An unconditional caller override prevents disabling Python bindings.
-- Selective installation must include Python modules and source exports.
+Reason:
+- FlyDSL's Python C API needs installed MLIR
+  aggregate objects. TheRock's LLVM cache turns
+  their installation off for stock SDK builds.
+- The compiler pre-hook runs after that cache loads.
+  It must replace the cached OFF setting to include
+  those objects in the SDK.
+- Selective installation omits Python modules and
+  source exports.
+- TheRock stages LLVM through named distributions.
+  When MLIR Python bindings are enabled, the
+  MLIRPythonModules and mlir-python-sources install
+  components must be included in dev for selective
+  packaging. A nonempty selection without dev omits
+  development files FlyDSL needs; an empty selection
+  installs all components.
+- MLIRdevTargets.cmake references the MLIR target,
+  but ROCm.cmake assigns it to fortran. MLIRConfig
+  loads dev before fortran and reports MLIR missing.
+- Flang also links libMLIR. Moving MLIR only to dev
+  omits libMLIR from compiler and fortran installs
+  when the dev distribution is disabled.
 
 Fix:
-- Default MLIR_ENABLE_BINDINGS_PYTHON ON outside Windows and OFF on it.
-- Preserve explicit OFF, existing cache values and the final compiler
-  override through amd-llvm_CMAKE_ARGS.
-- Forward the option through the current amd-llvm declaration.
-- Force MLIR aggregate object installation ON in the compiler pre-hook.
-- Add MLIRPythonModules and mlir-python-sources to the dev distribution.
-- Include aggregate objects, Python packages and extension sources in
-  the SDK development artifact.
+- Add MLIR_ENABLE_BINDINGS_PYTHON as a top-level
+  option, default ON outside Windows and OFF on
+  Windows. Keep explicit OFF, existing cache values,
+  and the final amd-llvm_CMAKE_ARGS override.
+- Forward the option through the current amd-llvm
+  declaration.
+- Turn aggregate-object installation ON in the
+  pre-hook after the compiler cache loads.
+- Add MLIRPythonModules and mlir-python-sources to
+  dev. Package aggregate objects, Python packages,
+  and extension sources in the SDK dev artifact.
+- Move MLIR from fortran to compiler, which loads
+  before dev and is installed without dev. Include
+  the matching mlir-compiler-cmake-exports component.
+- Avoid duplicate distribution components when
+  reconfiguring the same build tree.
 
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
  compiler/CMakeLists.txt          |  6 ++++++
  compiler/artifact-amd-llvm.toml  |  8 ++++----
- compiler/pre_hook_amd-llvm.cmake | 12 ++++++++++++
- 3 files changed, 22 insertions(+), 4 deletions(-)
+ compiler/pre_hook_amd-llvm.cmake | 27 +++++++++++++++++++++++++++
+ 3 files changed, 37 insertions(+), 4 deletions(-)
 
 diff --git a/compiler/CMakeLists.txt b/compiler/CMakeLists.txt
-index ccf1354..38c6b07 100644
+index f2d17dfef..cfdd524f2 100644
 --- a/compiler/CMakeLists.txt
 +++ b/compiler/CMakeLists.txt
 @@ -2,6 +2,11 @@
  # SPDX-License-Identifier: MIT
-
+ 
  if(THEROCK_ENABLE_COMPILER)
 +  option(MLIR_ENABLE_BINDINGS_PYTHON
 +    "Build MLIR Python bindings in the SDK"
@@ -53,16 +72,16 @@ index ccf1354..38c6b07 100644
    if(NOT DEFINED THEROCK_BUILD_COMGR_TESTS)
      # Driver builds only need the comgr DLL and PDB
      if(WIN32 AND THEROCK_FLAG_WINDOWS_DRIVER_BUILD)
-@@ -205,6 +210,7 @@ if(THEROCK_ENABLE_COMPILER)
+@@ -202,6 +207,7 @@ if(THEROCK_ENABLE_COMPILER)
        lib/llvm/bin
      CMAKE_ARGS
        ${_amd_llvm_cmake_args}
 +      -DMLIR_ENABLE_BINDINGS_PYTHON=${MLIR_ENABLE_BINDINGS_PYTHON}
-
+ 
        # TheRock-only / not owned by the cache.
        # Note that if LLVM_SMREV_REPO and LLVM_FORCE_VC_REVISION are empty,
 diff --git a/compiler/artifact-amd-llvm.toml b/compiler/artifact-amd-llvm.toml
-index 3653933..c481794 100644
+index 36539333a..c481794b2 100644
 --- a/compiler/artifact-amd-llvm.toml
 +++ b/compiler/artifact-amd-llvm.toml
 @@ -1,9 +1,5 @@
@@ -87,24 +106,39 @@ index 3653933..c481794 100644
  exclude = [
    "lib/llvm/lib/clang/**",
 diff --git a/compiler/pre_hook_amd-llvm.cmake b/compiler/pre_hook_amd-llvm.cmake
-index 85b544c..7141121 100644
+index 85b544c56..552170e1b 100644
 --- a/compiler/pre_hook_amd-llvm.cmake
 +++ b/compiler/pre_hook_amd-llvm.cmake
-@@ -21,6 +21,18 @@
+@@ -21,6 +21,33 @@
  set(BUILD_SHARED_LIBS OFF)
-
+ 
  if(NOT WIN32)
 +  # The compiler cache disables these objects because stock artifacts omit them.
 +  # FlyDSL needs them, and artifact-amd-llvm.toml includes them in this SDK.
 +  set(MLIR_INSTALL_AGGREGATE_OBJECTS ON CACHE BOOL "Install MLIR aggregate object libraries for FlyDSL" FORCE)
 +
-+  # Selective LLVM staging must install Python targets as well as the exports
-+  # that reference them. The compiler cache initializes this list before the hook.
++  # Dev exports reference MLIR, and Flang links libMLIR. The compiler
++  # distribution loads before dev and is staged without dev.
++  get_property(_mlir_fortran_components CACHE LLVM_fortran_DISTRIBUTION_COMPONENTS PROPERTY VALUE)
++  list(REMOVE_ITEM _mlir_fortran_components MLIR)
++  set_property(CACHE LLVM_fortran_DISTRIBUTION_COMPONENTS PROPERTY VALUE "${_mlir_fortran_components}")
++  unset(_mlir_fortran_components)
++
++  get_property(_mlir_compiler_components CACHE LLVM_compiler_DISTRIBUTION_COMPONENTS PROPERTY VALUE)
++  list(APPEND _mlir_compiler_components MLIR mlir-compiler-cmake-exports)
++  list(REMOVE_DUPLICATES _mlir_compiler_components)
++  set_property(CACHE LLVM_compiler_DISTRIBUTION_COMPONENTS PROPERTY VALUE "${_mlir_compiler_components}")
++  unset(_mlir_compiler_components)
++
++  # The compiler cache initializes these lists before the hook. Avoid
++  # duplicating components when CMake reconfigures the same build tree.
++  get_property(_mlir_dev_components CACHE LLVM_dev_DISTRIBUTION_COMPONENTS PROPERTY VALUE)
 +  if(MLIR_ENABLE_BINDINGS_PYTHON)
-+    set_property(CACHE LLVM_dev_DISTRIBUTION_COMPONENTS APPEND PROPERTY VALUE
-+      MLIRPythonModules
-+      mlir-python-sources)
++    list(APPEND _mlir_dev_components MLIRPythonModules mlir-python-sources)
 +  endif()
++  list(REMOVE_DUPLICATES _mlir_dev_components)
++  set_property(CACHE LLVM_dev_DISTRIBUTION_COMPONENTS PROPERTY VALUE "${_mlir_dev_components}")
++  unset(_mlir_dev_components)
 +
    # Hosts whose C long double is already IEEE-754 binary128 (ppc64le,
    # riscv64, aarch64) do not need libquadmath: flang-rt folds the F128 entry points
