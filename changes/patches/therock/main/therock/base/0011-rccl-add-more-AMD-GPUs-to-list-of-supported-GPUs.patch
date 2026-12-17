@@ -8,24 +8,24 @@ Subject: [PATCH] rccl add more AMD GPUs to list of supported GPUs
 - Fix builds for targets that previously fell
   back to gfx906 because they were missing from
   the supported list.
-- Disable GetHwId on iGPUs and newer GPUs
-  where s_getreg_b32 HW_REG_HW_ID is not
-  supported.
+- The pinned rocm-systems revision removed
+  GetHwId from JitterBench/Common.hpp. The
+  earlier macro change is no longer needed.
 - Drop the obsolete trace_hwreg hunk because it
   was removed from rocm-systems 10.0.
 
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
- ...e-amd-gpus-to-list-of-supported-GPUs.patch | 56 +++++++++++++++++++
- 1 file changed, 56 insertions(+)
+ ...e-amd-gpus-to-list-of-supported-GPUs.patch | 39 +++++++++++++++++++
+ 1 file changed, 39 insertions(+)
  create mode 100644 patches/amd-mainline/rocm-systems/0006-rccl-add-more-amd-gpus-to-list-of-supported-GPUs.patch
 
 diff --git a/patches/amd-mainline/rocm-systems/0006-rccl-add-more-amd-gpus-to-list-of-supported-GPUs.patch b/patches/amd-mainline/rocm-systems/0006-rccl-add-more-amd-gpus-to-list-of-supported-GPUs.patch
 new file mode 100644
-index 0000000..e8d9f90
+index 0000000..b6e1e99
 --- /dev/null
 +++ b/patches/amd-mainline/rocm-systems/0006-rccl-add-more-amd-gpus-to-list-of-supported-GPUs.patch
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,39 @@
 +From da4ecc349849f97efb5ec72017cb376d6fae7913 Mon Sep 17 00:00:00 2001
 +From: Mika Laitio <mika.laitio@amd.com>
 +Date: Wed, 19 Aug 2026 14:48:09 -0700
@@ -36,15 +36,14 @@ index 0000000..e8d9f90
 +- Fix builds for targets that previously fell
 +  back to gfx906 because they were missing from
 +  the supported list.
-+- Disable GetHwId on iGPUs and newer GPUs
-+  where s_getreg_b32 HW_REG_HW_ID is not
-+  supported.
++- GetHwId handling for these GPUs is no longer
++  needed: the pinned rocm-systems revision
++  removed that macro from JitterBench/Common.hpp.
 +
 +Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 +---
-+ projects/rccl/CMakeLists.txt               | 6 ++++++
-+ projects/rccl/tools/JitterBench/Common.hpp | 5 +++--
-+ 2 files changed, 9 insertions(+), 2 deletions(-)
++ projects/rccl/CMakeLists.txt | 6 ++++++
++ 1 file changed, 6 insertions(+)
 +
 +diff --git a/projects/rccl/CMakeLists.txt b/projects/rccl/CMakeLists.txt
 +index aa6f91e8..ae49c72d 100644
@@ -66,19 +65,3 @@ index 0000000..e8d9f90
 +       gfx1151
 +       gfx1170
 +       gfx1171
-+diff --git a/projects/rccl/tools/JitterBench/Common.hpp b/projects/rccl/tools/JitterBench/Common.hpp
-+index 41ba5b51..39e5781f 100644
-+--- a/projects/rccl/tools/JitterBench/Common.hpp
-++++ b/projects/rccl/tools/JitterBench/Common.hpp
-+@@ -43,8 +43,9 @@ THE SOFTWARE.
-+ #endif
-+ 
-+ // Macro for collecting HW_REG_HW_ID
-+-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1151__) || \
-+-    defined(__gfx1170__) || defined(__gfx1171__) || defined(__NVCC__)
-++#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-++    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1170__) || defined(__gfx1171__) || \
-++    defined(__NVCC__)
-+ #define GetHwId(val) \
-+   val = 0
-+ #else
