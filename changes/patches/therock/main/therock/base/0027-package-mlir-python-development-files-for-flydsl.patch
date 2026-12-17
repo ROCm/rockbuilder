@@ -1,4 +1,4 @@
-From d953468e4295f492d9a99ade9cd7fd1aa8c04a7c Mon Sep 17 00:00:00 2001
+From b3b3ac7550926952b1895ece3374429bd35f1047 Mon Sep 17 00:00:00 2001
 From: Mika Laitio <mika.laitio@amd.com>
 Date: Tue, 15 Dec 2026 11:56:53 -0800
 Subject: [PATCH] package MLIR Python development files
@@ -31,6 +31,19 @@ Reason:
   omits libMLIR from compiler and fortran installs
   when the dev distribution is disabled.
 
+- MLIR bindings contain CPython-specific
+  extensions. Core and devel SDK wheels collect
+  them below LLVM's package tree and become
+  unusable with a different Python version.
+- MLIR Python bindings require nanobind 2.9 or
+  newer, but TheRock requirements.txt omits it.
+- An unbounded nanobind>=2.9 requirement lets CI
+  select 3.1.0. MLIR's CMake package requests
+  version 2.9 and rejects 3.1.0 as incompatible:
+  Could not find a configuration file for package
+  "nanobind" that is compatible with requested
+  version "2.9".
+
 Fix:
 - Add MLIR_ENABLE_BINDINGS_PYTHON as a top-level
   option, default ON outside Windows and OFF on
@@ -49,15 +62,532 @@ Fix:
 - Avoid duplicate distribution components when
   reconfiguring the same build tree.
 
+- Add nanobind>=2.9,<3 to requirements.txt.
+- Stage MLIR bindings in a separate CPython wheel
+  through build_tools packaging rules.
+- Relocate artifact and wheel paths in one call.
+- Keep the wheel template with SDK templates.
+- Tag the wheel from the compiled CPython ABI.
+- Add core library RPATHs and index ownership.
+- Exclude the modules from generic SDK wheels.
+- Keep MLIR wheel tests with build_tools tests.
+
+Testing
+- 206 focused tests passed; one was skipped.
+- pre-commit passed on the changed files.
+- Checked MLIR modules in built LLVM artifacts.
+
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
- compiler/CMakeLists.txt          |  6 ++++++
- compiler/artifact-amd-llvm.toml  |  8 ++++----
- compiler/pre_hook_amd-llvm.cmake | 27 +++++++++++++++++++++++++++
- 3 files changed, 37 insertions(+), 4 deletions(-)
+ build_tools/_therock_utils/py_packaging.py         |  28 +++-
+ build_tools/build_python_packages.py               |  33 +++-
+ .../python/rocm_whl_next_asan_ownership.yaml       |   2 +
+ .../packaging/python/rocm_whl_next_ownership.yaml  |   3 +
+ .../python/templates/rocm-mlir-python/MANIFEST.in  |   1 +
+ .../templates/rocm-mlir-python/pyproject.toml      |   3 +
+ .../python/templates/rocm-mlir-python/setup.py     |  72 ++++++++
+ .../src/rocm_mlir_python/__init__.py               |   4 +
+ .../templates/rocm/src/rocm_sdk/_dist_info.py      |   7 +
+ build_tools/tests/mlir_python_wheel_test.py        | 182 +++++++++++++++++++++
+ compiler/CMakeLists.txt                            |   6 +
+ compiler/artifact-amd-llvm.toml                    |   8 +-
+ compiler/pre_hook_amd-llvm.cmake                   |  27 +++
+ requirements.txt                                   |   1 +
+ 14 files changed, 369 insertions(+), 8 deletions(-)
 
+diff --git a/build_tools/_therock_utils/py_packaging.py b/build_tools/_therock_utils/py_packaging.py
+index 6c6251d97..1ed601307 100644
+--- a/build_tools/_therock_utils/py_packaging.py
++++ b/build_tools/_therock_utils/py_packaging.py
+@@ -354,7 +354,11 @@ class PopulatedDistPackage:
+         return package_dest_dir
+ 
+     def populate_runtime_files(
+-        self, artifacts: ArtifactCatalog
++        self,
++        artifacts: ArtifactCatalog,
++        *,
++        source_prefix: Path | None = None,
++        destination_relpath: Path | None = None,
+     ) -> "PopulatedDistPackage":
+         """Populates runtime files in an artifact catalog to the platform directory.
+ 
+@@ -364,7 +368,17 @@ class PopulatedDistPackage:
+         In this context, "runtime" means that we are only populating a subset of files
+         needed by runtime packages. Specifically, this impacts shared library symlinks,
+         which only populate the soname variant in the link farm.
++
++        Pass source_prefix and destination_relpath together to relocate an artifact
++        subtree into a different package directory.
+         """
++        if (source_prefix is None) != (destination_relpath is None):
++            raise ValueError(
++                "source_prefix and destination_relpath must be supplied together"
++            )
++        if destination_relpath is not None:
++            self._platform_dir = self.path / destination_relpath
++
+         log(
+             f"::: Populating runtime files {self.logical_name}[{self.target_family}]: "
+             f"{self.path}"
+@@ -379,7 +393,12 @@ class PopulatedDistPackage:
+         for relpath, dir_entry in artifacts.pm.matches():
+             if self.files.has(relpath):
+                 continue
+-            dest_path = package_dest_dir / relpath
++            dest_relpath = (
++                Path(relpath).relative_to(source_prefix)
++                if source_prefix is not None
++                else Path(relpath)
++            )
++            dest_path = package_dest_dir / dest_relpath
+             if dir_entry.is_symlink():
+                 # Chase the symlink.
+                 self._populate_runtime_symlink(relpath, dest_path, dir_entry)
+@@ -598,6 +617,7 @@ class PopulatedDistPackage:
+         *,
+         addl_artifact_names: Sequence[str] = (),
+         exclude_components: Sequence[str] = (),
++        exclude_paths: Sequence[str] = (),
+     ) -> None:
+         """Populates non-link devel files and records the remaining links."""
+         package_path = self.platform_dir
+@@ -641,7 +661,9 @@ class PopulatedDistPackage:
+                 return False
+             return True
+ 
+-        artifacts = self.params.filter_artifacts(_devel_artifact_filter)
++        artifacts = self.params.filter_artifacts(
++            _devel_artifact_filter, excludes=exclude_paths
++        )
+         log(f"::: Populating devel package {package_path}")
+         for an, an_path in artifacts.artifact_basedirs:
+             log(f"  + {an}: {an_path}")
+diff --git a/build_tools/build_python_packages.py b/build_tools/build_python_packages.py
+index 7de7ea384..5f639eac7 100755
+--- a/build_tools/build_python_packages.py
++++ b/build_tools/build_python_packages.py
+@@ -32,6 +32,9 @@ from _therock_utils.cmake_amdgpu_targets import amdgpu_family_map, expand_famili
+ from _therock_utils.py_packaging import Parameters, PopulatedDistPackage, build_packages
+ from _therock_utils.sdk_targets import group_package_targets, package_owner
+ 
++MLIR_PYTHON_PREFIX = "lib/llvm/python_packages/mlir_core/mlir"
++MLIR_PYTHON_EXCLUDES = [f"{MLIR_PYTHON_PREFIX}/**"]
++
+ 
+ def _amdgpu_families_arg(value: str) -> list[str] | None:
+     """Argparse type for --linux/windows-amdgpu-families CLI flags.
+@@ -322,6 +325,7 @@ def run(args: argparse.Namespace):
+                 "lib/librocprof-sys*",
+                 "lib/python/site-packages/rocprofsys/**",
+                 "lib/python*/site-packages/rocprof_trace_decoder/**",
++                *MLIR_PYTHON_EXCLUDES,
+                 "lib/rocprofiler-systems/**",
+                 "libexec/rocprofiler-systems/**",
+                 "share/**/rocprofiler-systems/**",
+@@ -330,6 +334,8 @@ def run(args: argparse.Namespace):
+     )
+     mark_amdsmi_rocm_sdk_core(core.platform_dir)
+ 
++    populate_mlir_python(params, core, host_triple)
++
+     profiler_artifacts = params.filter_artifacts(
+         profiler_artifact_filter,
+         includes=PROFILER_WHEEL_INCLUDES,
+@@ -395,6 +401,26 @@ def _artifact_catalog_has_matches(artifacts: ArtifactCatalog) -> bool:
+     return any(True for _ in artifacts.pm.matches())
+ 
+ 
++def populate_mlir_python(
++    params: Parameters, core: PopulatedDistPackage, host_triple: str | None
++) -> None:
++    """Stage the compiler's MLIR Python bindings in their own wheel."""
++    artifacts = params.filter_artifacts(
++        lambda an: an.name == "amd-llvm" and an.component in ("lib", "run", "dev"),
++        includes=[f"{MLIR_PYTHON_PREFIX}/**"],
++    )
++    if _artifact_catalog_has_matches(artifacts):
++        mlir = PopulatedDistPackage(params, logical_name="mlir_python")
++        mlir.rpath_dep(core, "lib/llvm/lib")
++        if host_triple:
++            mlir.rpath_dep(core, f"lib/llvm/lib/{host_triple}")
++        mlir.populate_runtime_files(
++            artifacts,
++            source_prefix=Path(MLIR_PYTHON_PREFIX),
++            destination_relpath=Path("src/mlir"),
++        )
++
++
+ def _run_kpack_split(
+     args: argparse.Namespace,
+     params: Parameters,
+@@ -485,6 +511,7 @@ def _run_kpack_split(
+             "mirage",
+         ],
+         exclude_components=["test"],
++        exclude_paths=MLIR_PYTHON_EXCLUDES,
+     )
+     if args.build_packages:
+         build_packages(
+@@ -586,6 +613,7 @@ def _run_legacy(
+                 "rocjitsu",
+                 "mirage",
+             ],
++            exclude_paths=MLIR_PYTHON_EXCLUDES,
+         )
+         if args.build_packages:
+             build_packages(
+@@ -763,7 +791,10 @@ def main(argv: list[str]):
+         "--wheel-compression",
+         default=True,
+         action=argparse.BooleanOptionalAction,
+-        help="Apply compression when building wheels (disable for faster iteration or prior to recompression activities)",
++        help=(
++            "Apply compression when building wheels (disable for faster "
++            "iteration or prior to recompression activities)"
++        ),
+     )
+     p.add_argument(
+         "--wheel-build-workers",
+diff --git a/build_tools/packaging/python/rocm_whl_next_asan_ownership.yaml b/build_tools/packaging/python/rocm_whl_next_asan_ownership.yaml
+index dc5c2f37c..f6ca0763a 100644
+--- a/build_tools/packaging/python/rocm_whl_next_asan_ownership.yaml
++++ b/build_tools/packaging/python/rocm_whl_next_asan_ownership.yaml
+@@ -25,6 +25,8 @@ python_indexes:
+     packages:
+       rocm:
+         owner_path: core/whl-next-asan
++      rocm-mlir-python:
++        owner_path: core/whl-next-asan
+       rocm-profiler:
+         owner_path: core/whl-next-asan
+       rocm-sdk-core:
+diff --git a/build_tools/packaging/python/rocm_whl_next_ownership.yaml b/build_tools/packaging/python/rocm_whl_next_ownership.yaml
+index 2805fdd6f..b93b2f2ac 100644
+--- a/build_tools/packaging/python/rocm_whl_next_ownership.yaml
++++ b/build_tools/packaging/python/rocm_whl_next_ownership.yaml
+@@ -240,6 +240,9 @@ python_indexes:
+       rocm-bootstrap:
+         owner_path: third-party/whl-next
+         stream_group: all
++      rocm-mlir-python:
++        owner_path: core/whl-next
++        stream_group: all
+       rocm-profiler:
+         owner_path: core/whl-next
+         stream_group: all
+diff --git a/build_tools/packaging/python/templates/rocm-mlir-python/MANIFEST.in b/build_tools/packaging/python/templates/rocm-mlir-python/MANIFEST.in
+new file mode 100644
+index 000000000..edb9638ba
+--- /dev/null
++++ b/build_tools/packaging/python/templates/rocm-mlir-python/MANIFEST.in
+@@ -0,0 +1 @@
++recursive-include src/mlir *
+diff --git a/build_tools/packaging/python/templates/rocm-mlir-python/pyproject.toml b/build_tools/packaging/python/templates/rocm-mlir-python/pyproject.toml
+new file mode 100644
+index 000000000..c30e30059
+--- /dev/null
++++ b/build_tools/packaging/python/templates/rocm-mlir-python/pyproject.toml
+@@ -0,0 +1,3 @@
++[build-system]
++requires = ["setuptools>=80.9.0,<82.0.0"]
++build-backend = "setuptools.build_meta"
+diff --git a/build_tools/packaging/python/templates/rocm-mlir-python/setup.py b/build_tools/packaging/python/templates/rocm-mlir-python/setup.py
+new file mode 100644
+index 000000000..22a1265e3
+--- /dev/null
++++ b/build_tools/packaging/python/templates/rocm-mlir-python/setup.py
+@@ -0,0 +1,72 @@
++# Copyright Advanced Micro Devices, Inc.
++# SPDX-License-Identifier: MIT
++
++"""Build the MLIR bindings wheel for the compiler's Python ABI."""
++
++import importlib.util
++import os
++from pathlib import Path
++import re
++import sysconfig
++
++from setuptools import find_packages, setup
++from setuptools.command.bdist_wheel import bdist_wheel
++
++
++THIS_DIR = Path(__file__).resolve().parent
++MLIR_DIR = THIS_DIR / "src" / "mlir"
++EXTENSION_ABI_RE = re.compile(r"\.cpython-(3[0-9]+)-[^/]+\.so$")
++
++
++def detect_python_abi() -> tuple[str, str]:
++    """Read the ABI of the compiled MLIR modules, not the wheel builder."""
++    abis = {
++        match.group(1)
++        for path in MLIR_DIR.rglob("*.so")
++        if (match := EXTENSION_ABI_RE.search(path.name)) is not None
++    }
++    if len(abis) != 1:
++        raise RuntimeError(
++            f"Expected one MLIR Python ABI in {MLIR_DIR}, found {sorted(abis)}"
++        )
++    abi = abis.pop()
++    return f"cp{abi}", f">=3.{int(abi[1:])},<3.{int(abi[1:]) + 1}"
++
++
++class MlirBdistWheel(bdist_wheel):
++    def finalize_options(self):
++        super().finalize_options()
++        self.root_is_pure = False
++
++    def get_tag(self):
++        _, _, platform_tag = super().get_tag()
++        return python_tag, python_tag, platform_tag
++
++
++dist_info_path = THIS_DIR / "src" / "rocm_mlir_python" / "_dist_info.py"
++spec = importlib.util.spec_from_file_location("rocm_mlir_dist_info", dist_info_path)
++if spec is None or spec.loader is None:
++    raise ImportError(f"Cannot load generated metadata from {dist_info_path}")
++dist_info = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(dist_info)
++
++python_tag, python_requires = detect_python_abi()
++
++setup(
++    name="rocm-mlir-python",
++    version=dist_info.__version__,
++    packages=find_packages(where="src"),
++    package_dir={"": "src"},
++    include_package_data=True,
++    zip_safe=False,
++    install_requires=[dist_info.ALL_PACKAGES["core"].get_dist_package_require()],
++    python_requires=python_requires,
++    options={
++        "bdist_wheel": {
++            "plat_name": os.getenv(
++                "ROCM_SDK_WHEEL_PLATFORM_TAG", sysconfig.get_platform()
++            )
++        }
++    },
++    cmdclass={"bdist_wheel": MlirBdistWheel},
++)
+diff --git a/build_tools/packaging/python/templates/rocm-mlir-python/src/rocm_mlir_python/__init__.py b/build_tools/packaging/python/templates/rocm-mlir-python/src/rocm_mlir_python/__init__.py
+new file mode 100644
+index 000000000..a018384bc
+--- /dev/null
++++ b/build_tools/packaging/python/templates/rocm-mlir-python/src/rocm_mlir_python/__init__.py
+@@ -0,0 +1,4 @@
++# Copyright Advanced Micro Devices, Inc.
++# SPDX-License-Identifier: MIT
++
++"""Package metadata for the ROCm MLIR Python bindings."""
+diff --git a/build_tools/packaging/python/templates/rocm/src/rocm_sdk/_dist_info.py b/build_tools/packaging/python/templates/rocm/src/rocm_sdk/_dist_info.py
+index b036f5b4f..5493c45a3 100644
+--- a/build_tools/packaging/python/templates/rocm/src/rocm_sdk/_dist_info.py
++++ b/build_tools/packaging/python/templates/rocm/src/rocm_sdk/_dist_info.py
+@@ -264,6 +264,13 @@ PackageEntry(
+     template_directory="rocm-profiler",
+     required=False,
+ )
++PackageEntry(
++    "mlir_python",
++    "rocm-mlir-python",
++    pure_py_package_name="rocm_mlir_python",
++    template_directory="rocm-mlir-python",
++    required=False,
++)
+ 
+ # TODO(#703,#1057): Use patterns for version suffixes and platform differences too?
+ 
+diff --git a/build_tools/tests/mlir_python_wheel_test.py b/build_tools/tests/mlir_python_wheel_test.py
+new file mode 100644
+index 000000000..aa72bb8ba
+--- /dev/null
++++ b/build_tools/tests/mlir_python_wheel_test.py
+@@ -0,0 +1,182 @@
++# Copyright Advanced Micro Devices, Inc.
++# SPDX-License-Identifier: MIT
++
++"""Tests for the MLIR Python wheel."""
++
++import shutil
++import subprocess
++import sys
++import sysconfig
++import tempfile
++import unittest
++import zipfile
++from pathlib import Path
++
++from _therock_utils.artifacts import ArtifactCatalog
++from _therock_utils.py_packaging import Parameters, PopulatedDistPackage, build_packages
++from build_python_packages import (
++    MLIR_PYTHON_EXCLUDES,
++    MLIR_PYTHON_PREFIX,
++    core_artifact_filter,
++    populate_mlir_python,
++)
++
++
++PYTHON_TAG = f"cp{sys.version_info.major}{sys.version_info.minor}"
++PYTHON_REQUIRES = (
++    f">={sys.version_info.major}.{sys.version_info.minor},"
++    f"<{sys.version_info.major}.{sys.version_info.minor + 1}"
++)
++
++
++def mlir_extension_name() -> str:
++    suffix = sysconfig.get_config_var("EXT_SUFFIX")
++    if not suffix:
++        raise RuntimeError("Python extension suffix is unavailable")
++    return f"_mlir{suffix}"
++
++
++class MlirTmpDirTestCase(unittest.TestCase):
++    def setUp(self):
++        self.temp_context = tempfile.TemporaryDirectory()
++        self.temp_dir = Path(self.temp_context.name)
++
++    def tearDown(self):
++        self.temp_context.cleanup()
++
++    def write_file(self, relpath: str, content: str = ""):
++        path = self.temp_dir / relpath
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text(content)
++        return path
++
++
++@unittest.skipUnless(
++    sys.implementation.name == "cpython" and sys.platform == "linux",
++    "MLIR bindings require Linux CPython",
++)
++class MlirPythonWheelTest(MlirTmpDirTestCase):
++    @unittest.skipUnless(
++        sys.platform == "linux" and shutil.which("cc") and shutil.which("patchelf"),
++        "needs ELF tools",
++    )
++    def test_extension_rpath_reaches_core_after_install(self):
++        artifact_dir = self.temp_dir / "artifacts"
++        artifact = artifact_dir / "amd-llvm_lib_generic"
++        extension = (
++            artifact
++            / "stage"
++            / MLIR_PYTHON_PREFIX
++            / "_mlir_libs"
++            / mlir_extension_name()
++        )
++        extension.parent.mkdir(parents=True)
++        source = self.write_file("extension.c", "int mlir_test(void) { return 1; }\n")
++        subprocess.run(
++            ["cc", "-shared", "-fPIC", str(source), "-o", str(extension)], check=True
++        )
++        self.write_file(
++            str(artifact.relative_to(self.temp_dir) / "artifact_manifest.txt"),
++            "stage\n",
++        )
++
++        params = Parameters(
++            dest_dir=self.temp_dir / "packages",
++            version="0.0.1.dev0",
++            version_suffix="",
++            artifacts=ArtifactCatalog(artifact_dir),
++        )
++        core = PopulatedDistPackage(params, logical_name="core")
++        populate_mlir_python(params, core, None)
++        mlir = params.populated_packages[-1]
++        self.assertEqual(mlir.logical_name, "mlir_python")
++
++        packaged_extension = mlir.platform_dir / "_mlir_libs" / extension.name
++        rpath = subprocess.check_output(
++            ["patchelf", "--print-rpath", str(packaged_extension)], text=True
++        ).strip()
++        self.assertIn("$ORIGIN/../../", rpath)
++        installed_site_packages = self.temp_dir / "site-packages"
++        expected_core = (
++            installed_site_packages / core.entry.get_py_package_name() / "lib/llvm/lib"
++        )
++        resolved_rpath = (
++            installed_site_packages / "mlir/_mlir_libs" / rpath.replace("$ORIGIN/", "")
++        ).resolve()
++        self.assertEqual(resolved_rpath, expected_core)
++
++    def test_wheel_uses_compiler_abi_and_keeps_shared_wheels_generic(self):
++        artifact_dir = self.temp_dir / "artifacts"
++        artifact = artifact_dir / "amd-llvm_lib_generic"
++        stage = artifact / "stage"
++        mlir_dir = stage / MLIR_PYTHON_PREFIX
++        self.write_file(str(mlir_dir.relative_to(self.temp_dir) / "__init__.py"))
++        self.write_file(
++            str(mlir_dir.relative_to(self.temp_dir) / "_mlir_libs/__init__.py")
++        )
++        self.write_file(
++            str(
++                mlir_dir.relative_to(self.temp_dir)
++                / "_mlir_libs"
++                / mlir_extension_name()
++            ),
++            "synthetic extension",
++        )
++        self.write_file(
++            str(mlir_dir.relative_to(self.temp_dir) / "_mlir_libs/libnanobind-mlir.so"),
++            "support",
++        )
++        self.write_file(
++            str(artifact.relative_to(self.temp_dir) / "artifact_manifest.txt"),
++            "stage\n",
++        )
++
++        params = Parameters(
++            dest_dir=self.temp_dir / "packages",
++            version="0.0.1.dev0",
++            version_suffix="",
++            artifacts=ArtifactCatalog(artifact_dir),
++        )
++        core = PopulatedDistPackage(params, logical_name="core")
++        core.populate_runtime_files(
++            params.filter_artifacts(core_artifact_filter, excludes=MLIR_PYTHON_EXCLUDES)
++        )
++        self.assertFalse((core.platform_dir / MLIR_PYTHON_PREFIX).exists())
++
++        populate_mlir_python(params, core, None)
++        mlir = params.populated_packages[-1]
++        self.assertEqual(mlir.logical_name, "mlir_python")
++        devel = PopulatedDistPackage(params, logical_name="devel")
++        devel.populate_devel_files(exclude_paths=MLIR_PYTHON_EXCLUDES)
++        self.assertFalse((devel.platform_dir / MLIR_PYTHON_PREFIX).exists())
++
++        build_packages(params.dest_dir, package_dirs=[mlir.path], max_workers=1)
++        wheels = list((params.dest_dir / "dist").glob("rocm_mlir_python-*.whl"))
++        self.assertEqual(len(wheels), 1)
++        self.assertIn(f"-{PYTHON_TAG}-{PYTHON_TAG}-", wheels[0].name)
++        with zipfile.ZipFile(wheels[0]) as wheel:
++            names = wheel.namelist()
++            self.assertTrue(
++                any(
++                    name.endswith(f"mlir/_mlir_libs/{mlir_extension_name()}")
++                    for name in names
++                )
++            )
++            self.assertTrue(
++                any(
++                    name.endswith("mlir/_mlir_libs/libnanobind-mlir.so")
++                    for name in names
++                )
++            )
++            metadata_name = next(
++                name for name in names if name.endswith(".dist-info/METADATA")
++            )
++            metadata = wheel.read(metadata_name).decode()
++            self.assertIn(f"Requires-Python: {PYTHON_REQUIRES}", metadata)
++            self.assertIn("Requires-Dist: rocm-sdk-core==0.0.1.dev0", metadata)
++            wheel_name = next(
++                name for name in names if name.endswith(".dist-info/WHEEL")
++            )
++            self.assertIn(
++                f"Tag: {PYTHON_TAG}-{PYTHON_TAG}-", wheel.read(wheel_name).decode()
++            )
 diff --git a/compiler/CMakeLists.txt b/compiler/CMakeLists.txt
-index f2d17dfef..cfdd524f2 100644
+index 6e372be04..b497e35ce 100644
 --- a/compiler/CMakeLists.txt
 +++ b/compiler/CMakeLists.txt
 @@ -2,6 +2,11 @@
@@ -143,3 +673,15 @@ index 85b544c56..552170e1b 100644
    # Hosts whose C long double is already IEEE-754 binary128 (ppc64le,
    # riscv64, aarch64) do not need libquadmath: flang-rt folds the F128 entry points
    # into libflang_rt.runtime instead of building libflang_rt.quadmath.
+diff --git a/requirements.txt b/requirements.txt
+index a924ec29b..b28d1133c 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -13,6 +13,7 @@ setuptools>=80.9.0,<82.0.0
+ tomli==2.2.1; python_version <= '3.10'
+ pytest-cmake==0.13.0
+ mako>=1.1.3
++nanobind>=2.9,<3
+ jinja2>=3.0.0
+ pyelftools>=0.29
+ # Must match the botocore window required by the aiobotocore pinned in
