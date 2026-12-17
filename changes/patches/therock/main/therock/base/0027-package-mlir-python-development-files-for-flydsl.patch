@@ -1,4 +1,4 @@
-From b3b3ac7550926952b1895ece3374429bd35f1047 Mon Sep 17 00:00:00 2001
+From 17d44f1c69bfe7c977779650cae38a649bd28063 Mon Sep 17 00:00:00 2001
 From: Mika Laitio <mika.laitio@amd.com>
 Date: Tue, 15 Dec 2026 11:56:53 -0800
 Subject: [PATCH] package MLIR Python development files
@@ -35,9 +35,12 @@ Reason:
   extensions. Core and devel SDK wheels collect
   them below LLVM's package tree and become
   unusable with a different Python version.
-- MLIR Python bindings require nanobind 2.9 or
-  newer, but TheRock requirements.txt omits it.
-- An unbounded nanobind>=2.9 requirement lets CI
+- MLIR Python bindings require nanobind 2.9.
+  TheRock previously lacked that build dependency.
+- MLIR checks Python site-packages before its
+  CMake find_package call. Staged nanobind is not
+  in site-packages, so amd-llvm configure fails.
+- An unbounded nanobind>=2.9 requirement let CI
   select 3.1.0. MLIR's CMake package requests
   version 2.9 and rejects 3.1.0 as incompatible:
   Could not find a configuration file for package
@@ -62,7 +65,13 @@ Fix:
 - Avoid duplicate distribution components when
   reconfiguring the same build tree.
 
-- Add nanobind>=2.9,<3 to requirements.txt.
+- Build nanobind 2.9.0 as a third-party project.
+  Use the bundled robin-map from its source
+  archive, as upstream pip releases do. Add it
+  as an amd-llvm build dependency when MLIR Python
+  bindings are enabled. Keep it out of Python
+  requirements.txt. Pass its staged CMake package
+  directory to amd-llvm when bindings are enabled.
 - Stage MLIR bindings in a separate CPython wheel
   through build_tools packaging rules.
 - Relocate artifact and wheel paths in one call.
@@ -76,9 +85,16 @@ Testing
 - 206 focused tests passed; one was skipped.
 - pre-commit passed on the changed files.
 - Checked MLIR modules in built LLVM artifacts.
+- Configured and installed nanobind 2.9.0 with
+  NB_USE_SUBMODULE_DEPS=ON and NB_TEST=OFF.
+- Verified its CMake files and bundled robin-map
+  headers in the staged install.
+- Confirmed nanobind-config.cmake exists in the
+  third-party dist directory.
 
 Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 ---
+ CMakeLists.txt                                     |   1 +
  build_tools/_therock_utils/py_packaging.py         |  28 +++-
  build_tools/build_python_packages.py               |  33 +++-
  .../python/rocm_whl_next_asan_ownership.yaml       |   2 +
@@ -89,12 +105,25 @@ Signed-off-by: Mika Laitio <mika.laitio@amd.com>
  .../src/rocm_mlir_python/__init__.py               |   4 +
  .../templates/rocm/src/rocm_sdk/_dist_info.py      |   7 +
  build_tools/tests/mlir_python_wheel_test.py        | 182 +++++++++++++++++++++
- compiler/CMakeLists.txt                            |   6 +
+ compiler/CMakeLists.txt                            |  17 ++
  compiler/artifact-amd-llvm.toml                    |   8 +-
  compiler/pre_hook_amd-llvm.cmake                   |  27 +++
- requirements.txt                                   |   1 +
- 14 files changed, 369 insertions(+), 8 deletions(-)
+ third-party/CMakeLists.txt                         |   2 +-
+ third-party/nanobind/CMakeLists.txt                |  23 +++
+ 16 files changed, 404 insertions(+), 9 deletions(-)
 
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c86428b14..bc2db5e59 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -626,6 +626,7 @@ if(THEROCK_ENABLE_BASE)
+   add_subdirectory(base)
+ endif()
+ add_subdirectory(third-party/googletest)
++add_subdirectory(third-party/nanobind)
+ add_subdirectory(compiler)
+ add_subdirectory(third-party)
+ add_subdirectory(core)
 diff --git a/build_tools/_therock_utils/py_packaging.py b/build_tools/_therock_utils/py_packaging.py
 index 6c6251d97..1ed601307 100644
 --- a/build_tools/_therock_utils/py_packaging.py
@@ -587,7 +616,7 @@ index 000000000..aa72bb8ba
 +                f"Tag: {PYTHON_TAG}-{PYTHON_TAG}-", wheel.read(wheel_name).decode()
 +            )
 diff --git a/compiler/CMakeLists.txt b/compiler/CMakeLists.txt
-index 6e372be04..b497e35ce 100644
+index 6e372be04..3db5635ce 100644
 --- a/compiler/CMakeLists.txt
 +++ b/compiler/CMakeLists.txt
 @@ -2,6 +2,11 @@
@@ -602,14 +631,39 @@ index 6e372be04..b497e35ce 100644
    if(NOT DEFINED THEROCK_BUILD_COMGR_TESTS)
      # Driver builds only need the comgr DLL and PDB
      if(WIN32 AND THEROCK_FLAG_WINDOWS_DRIVER_BUILD)
-@@ -202,6 +207,7 @@ if(THEROCK_ENABLE_COMPILER)
+@@ -188,6 +193,15 @@ if(THEROCK_ENABLE_COMPILER)
+     endif()
+   endif()
+ 
++  set(_amd_llvm_nanobind_dep)
++  set(_amd_llvm_nanobind_args)
++  if(MLIR_ENABLE_BINDINGS_PYTHON)
++    set(_amd_llvm_nanobind_dep therock-nanobind)
++    get_target_property(_nanobind_dist_dir therock-nanobind THEROCK_DIST_DIR)
++    list(APPEND _amd_llvm_nanobind_args
++      "-Dnanobind_DIR=${_nanobind_dist_dir}/nanobind/cmake")
++  endif()
++
+   therock_cmake_subproject_declare(amd-llvm
+     USE_DIST_AMDGPU_TARGETS
+     # RPATH is set by ROCm.cmake / TheRock.cmake; keep TheRock's post-hook from
+@@ -202,6 +216,8 @@ if(THEROCK_ENABLE_COMPILER)
        lib/llvm/bin
      CMAKE_ARGS
        ${_amd_llvm_cmake_args}
 +      -DMLIR_ENABLE_BINDINGS_PYTHON=${MLIR_ENABLE_BINDINGS_PYTHON}
++      ${_amd_llvm_nanobind_args}
  
        # TheRock-only / not owned by the cache.
        # Note that if LLVM_SMREV_REPO and LLVM_FORCE_VC_REVISION are empty,
+@@ -221,6 +237,7 @@ if(THEROCK_ENABLE_COMPILER)
+       ${_extra_llvm_cmake_args}
+     BUILD_DEPS
+       rocm-cmake
++      ${_amd_llvm_nanobind_dep}
+     RUNTIME_DEPS
+       ${THEROCK_BUNDLED_ZLIB}
+       ${THEROCK_BUNDLED_ZSTD}
 diff --git a/compiler/artifact-amd-llvm.toml b/compiler/artifact-amd-llvm.toml
 index 36539333a..c481794b2 100644
 --- a/compiler/artifact-amd-llvm.toml
@@ -673,15 +727,45 @@ index 85b544c56..552170e1b 100644
    # Hosts whose C long double is already IEEE-754 binary128 (ppc64le,
    # riscv64, aarch64) do not need libquadmath: flang-rt folds the F128 entry points
    # into libflang_rt.runtime instead of building libflang_rt.quadmath.
-diff --git a/requirements.txt b/requirements.txt
-index a924ec29b..b28d1133c 100644
---- a/requirements.txt
-+++ b/requirements.txt
-@@ -13,6 +13,7 @@ setuptools>=80.9.0,<82.0.0
- tomli==2.2.1; python_version <= '3.10'
- pytest-cmake==0.13.0
- mako>=1.1.3
-+nanobind>=2.9,<3
- jinja2>=3.0.0
- pyelftools>=0.29
- # Must match the botocore window required by the aiobotocore pinned in
+diff --git a/third-party/CMakeLists.txt b/third-party/CMakeLists.txt
+index b337d3da7..d8fbae9e1 100644
+--- a/third-party/CMakeLists.txt
++++ b/third-party/CMakeLists.txt
+@@ -11,7 +11,7 @@ add_custom_target(therock-third-party)
+ 
+ # googletest is declared before compiler/ (see the root CMakeLists.txt); attach
+ # it to the aggregate here, where therock-third-party exists.
+-add_dependencies(therock-third-party therock-googletest)
++add_dependencies(therock-third-party therock-googletest therock-nanobind)
+ 
+ # No-dep third party libraries (alphabetical)
+ add_subdirectory(Catch2)
+diff --git a/third-party/nanobind/CMakeLists.txt b/third-party/nanobind/CMakeLists.txt
+new file mode 100644
+index 000000000..7ada35fd1
+--- /dev/null
++++ b/third-party/nanobind/CMakeLists.txt
+@@ -0,0 +1,23 @@
++# Copyright Advanced Micro Devices, Inc.
++# SPDX-License-Identifier: MIT
++
++therock_subproject_fetch(therock-nanobind-sources
++  CMAKE_PROJECT
++  # Source distribution includes the bundled robin-map headers.
++  URL https://files.pythonhosted.org/packages/source/n/nanobind/nanobind-2.9.0.tar.gz
++  URL_HASH SHA256=c8d5154c4f44a52cccbc18fdb824c6e9ce55ee97a2f52e80116b65ef7ca34fd8
++)
++
++therock_cmake_subproject_declare(therock-nanobind
++  USE_DIST_AMDGPU_TARGETS
++  BACKGROUND_BUILD
++  EXCLUDE_FROM_ALL
++  NO_MERGE_COMPILE_COMMANDS
++  OUTPUT_ON_FAILURE
++  EXTERNAL_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/source"
++  CMAKE_ARGS
++    -DNB_TEST=OFF
++    -DNB_USE_SUBMODULE_DEPS=ON
++)
++therock_cmake_subproject_provide_package(therock-nanobind nanobind nanobind/cmake)
++therock_cmake_subproject_activate(therock-nanobind)

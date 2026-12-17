@@ -38,9 +38,10 @@ Signed-off-by: Mika Laitio <mika.laitio@amd.com>
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -552,6 +552,20 @@
+@@ -552,7 +552,21 @@
  endif()
  add_subdirectory(third-party/googletest)
+ add_subdirectory(third-party/nanobind)
  add_subdirectory(compiler)
 +# Linux Mesa needs the matching LLVM shader backend for CDNA buffer copies
 +# and tiled readback. Declare it after the compiler, keeping its build paths.

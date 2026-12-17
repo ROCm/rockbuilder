@@ -83,7 +83,7 @@ def install_packages(venv_already_existed):
                     "installing windows-curses")
     if not IS_WINDOWS:
         run_cmd(
-            [python_exec, "-m", "pip", "install", "nanobind==2.12.0",
+            [python_exec, "-m", "pip", "install",
              "numpy>=1.26.0", "pybind11>=2.10.0"],
             "installing MLIR Python build dependencies",
         )
