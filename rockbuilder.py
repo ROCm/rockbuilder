@@ -156,6 +156,11 @@ def create_argument_parser_with_basic_options(rock_builder_home_dir,
         default=False,
     )
     parser.add_argument(
+        "--single-phase",
+        action="store_true",
+        help="Run only the selected phase, without earlier phases",
+    )
+    parser.add_argument(
         "--src-dir",
         type=Path,
         help="Specify exact directory where to checkout source code for app config is specified instead of application list.",
@@ -219,51 +224,24 @@ def create_build_argument_parser(
 
 
 def parse_build_arguments(parser):
-    # parse command line parameters
     args = parser.parse_args()
-    if (
-        ("--checkout" in sys.argv)
-        or ("--clean" in sys.argv)
-        or ("--init" in sys.argv)
-        or ("--hipify" in sys.argv)
-        or ("--pre_config" in sys.argv)
-        or ("--config" in sys.argv)
-        or ("--post_config" in sys.argv)
-        or ("--build" in sys.argv)
-        or ("--install" in sys.argv)
-        or ("--post_install" in sys.argv)
-    ):
-        # If cmd_phase argument is specified:
-        #
-        # 1) we will execute the command even if the stamp file exist.
-        # 2) we will clean all cmd-phase stamps remaining that phase.
-        #    Because init function is always called, we need to have
-        #    separate flag to indicate whether "--init" was given as a parameter.
-        if ("--init" in sys.argv):
-            args.cmd_init_force_exec = True
-        else:
-            args.cmd_init_force_exec = False
-        args.cmd_any_force_exec = True
-        print("checkout/init/clean/hipify/pre_config/config/post_config/build/install/post_install argument specified")
-    else:
-        args.cmd_init_force_exec = False
-        args.cmd_any_force_exec = False
-        # print("Action not specified.(checkout/init/clean/hipify/pre_config/config/post_config/build/install/post_install)")
-        # print("Using default values")
-        # enable everything except clean
-        args.clean = False
-        args.init = True
-        args.checkout = True
-        args.hipify = True
-        args.pre_config = True
-        args.config = True
-        args.post_config = True
-        args.build = True
-        args.install = True
-        args.post_install = True
-    # force the hipify step always as a part of the checkout
-    if args.checkout:
-        args.hipify = True
+    # Build phases run in dependency order. A selected phase normally
+    # includes every earlier phase, stopping before later phases.
+    # Keep this order aligned with the calls in do_therock().
+    phases = ("init", "checkout", "hipify", "pre_config", "config", "post_config", "build", "install", "post_install")
+    requested = [phase for phase in phases if getattr(args, phase)]
+    if args.single_phase and (len(requested) != 1 or args.clean):
+        parser.error("--single-phase requires exactly one phase and cannot be used with --clean")
+    args.forced_phases = frozenset(requested)
+    args.cmd_init_force_exec = "init" in requested
+    args.cmd_any_force_exec = bool(requested or args.clean)
+    if requested and not args.single_phase:
+        last_phase = phases.index(requested[-1])
+        for phase in phases[: last_phase + 1]:
+            setattr(args, phase, True)
+    elif not requested and not args.clean:
+        for phase in phases:
+            setattr(args, phase, True)
 
     return args
 
@@ -327,62 +305,45 @@ def do_therock(prj_builder, args):
             clean_only = is_clean_only(args)
             if not clean_only:
                 prj_builder.do_env_setup()
-            exec_next_phase = False
-            # print("do_env_setup done")
+            forced_phases = getattr(args, "forced_phases", None)
 
-            # then do all possible commands requested for the project
-            # multiple steps possible, so do not use else's here
+            def force_phase(phase):
+                return args.cmd_any_force_exec if forced_phases is None else phase in forced_phases
 
-            # init command differs from others
-            # and will be executed always even if not arg flag is specified
-            # It can be used to execute a script that can be used for example
-            # to set an environment variable for the revision to be checked out
-            if not clean_only:
+            # Init supplies variables needed by the normal phase sequence.
+            if not clean_only and (not getattr(args, "single_phase", False) or args.init):
                 prj_builder.printout("init")
                 prj_builder.init(
-                    args.cmd_init_force_exec,
-                    args.cmd_any_force_exec,
+                    force_phase("init"),
+                    False,
                 )
-                if args.cmd_init_force_exec:
-                    exec_next_phase = True
             if args.clean:
                 prj_builder.printout("clean")
                 prj_builder.clean(args.cmd_init_force_exec, args.cmd_any_force_exec)
-            if args.checkout or exec_next_phase:
+            if args.checkout:
                 prj_builder.printout("checkout")
-                prj_builder.checkout(args.cmd_init_force_exec, args.cmd_any_force_exec)
-                # enable hipify always when doing the code checkout
-                # even if it is not requested explicitly to be it's own command
-                args.hipify = True
-                #if args.cmd_any_force_exec: exec_next_phase = True
-            if args.hipify or exec_next_phase:
+                prj_builder.checkout(False, force_phase("checkout"))
+            if args.hipify:
                 prj_builder.printout("hipify")
-                prj_builder.hipify(args.cmd_init_force_exec, args.cmd_any_force_exec)
-                #if args.cmd_any_force_exec: exec_next_phase = True
-            if args.pre_config or exec_next_phase:
+                prj_builder.hipify(False, force_phase("hipify"))
+            if args.pre_config:
                 prj_builder.printout("pre_config")
-                prj_builder.pre_config(args.cmd_init_force_exec, args.cmd_any_force_exec)
-                if args.cmd_any_force_exec: exec_next_phase = True
-            if args.config or exec_next_phase:
+                prj_builder.pre_config(False, force_phase("pre_config"))
+            if args.config:
                 prj_builder.printout("config")
-                prj_builder.config(args.cmd_init_force_exec, args.cmd_any_force_exec)
-                if args.cmd_any_force_exec: exec_next_phase = True
-            if args.post_config or exec_next_phase:
+                prj_builder.config(False, force_phase("config"))
+            if args.post_config:
                 prj_builder.printout("post_config")
-                prj_builder.post_config(args.cmd_init_force_exec, args.cmd_any_force_exec)
-                if args.cmd_any_force_exec: exec_next_phase = True
-            if args.build or exec_next_phase:
+                prj_builder.post_config(False, force_phase("post_config"))
+            if args.build:
                 prj_builder.printout("build")
-                prj_builder.build(args.cmd_init_force_exec, args.cmd_any_force_exec)
-                if args.cmd_any_force_exec: exec_next_phase = True
-            if args.install or exec_next_phase:
+                prj_builder.build(False, force_phase("build"))
+            if args.install:
                 prj_builder.printout("install")
-                prj_builder.install(args.cmd_init_force_exec, args.cmd_any_force_exec)
-                if args.cmd_any_force_exec: exec_next_phase = True
-            if args.post_install or exec_next_phase:
+                prj_builder.install(False, force_phase("install"))
+            if args.post_install:
                 prj_builder.printout("post_install")
-                prj_builder.post_install(args.cmd_init_force_exec, args.cmd_any_force_exec)
-                if args.cmd_any_force_exec: exec_next_phase = True
+                prj_builder.post_install(False, force_phase("post_install"))
             # in the end restore original environment variables
             # so that they do not cause problem for next possible project handled
             if not clean_only:
