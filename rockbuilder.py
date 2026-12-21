@@ -2,6 +2,7 @@
 
 import argparse
 import configparser
+import hashlib
 from email.errors import HeaderParseError
 from email.headerregistry import Address
 import sys
@@ -12,6 +13,7 @@ import math
 import shutil
 import subprocess
 import lib_python.app_builder as app_builder
+from lib_python.pin_resolution import AppPinResolver, COMMIT
 import rockbuilder_cfg as rcb_cfg_writer
 import lib_python.rcb_cfg_reader as rcb_cfg_reader
 import lib_python.rcb_constants as rcb_const
@@ -22,7 +24,7 @@ from lib_python.utils import get_rocm_sdk_env_variables
 from lib_python.utils import verify_env__python
 from lib_python.utils import get_python_wheel_rocm_sdk_gpu_list_str
 from lib_python.utils import get_os_memory_info
-from lib_python.repo_management import get_sdk_dir_name, get_wheel_install_base_dir
+from lib_python.repo_management import TAG_CHECKOUT, get_sdk_dir_name, get_wheel_install_base_dir
 from pathlib import Path, PurePosixPath
 
 
@@ -360,6 +362,59 @@ def do_therock(prj_builder, args):
             prj_builder.printout("skip")
             ret = True
     return ret
+
+
+def prepare_pin_source_checkout(builder, force_checkout=False):
+    """Prepare a patched source tree before reading dependency pins."""
+    if not builder.repo_url:
+        raise ValueError(f"{builder.app_cfg_base_name}: pin source needs REPO_URL")
+    digest = hashlib.sha256()
+    digest.update(builder.app_cfg_path.read_bytes())
+    digest.update((builder.app_version or "").encode())
+    digest.update(builder.repo_url.encode())
+    for root in builder.change_dir_root_arr:
+        patch_dir = builder.app_repo.get_app_patch_dir_root(root, builder.app_name, builder.app_patch_dir_base_name)
+        if patch_dir.is_dir():
+            for path in sorted(path for path in patch_dir.rglob("*") if path.is_file()):
+                digest.update(path.relative_to(patch_dir).as_posix().encode())
+                digest.update(path.read_bytes())
+            break
+    for source_dir in builder.app_repo.get_repo_file_source_dirs(builder.app_src_dir_path):
+        for path in sorted(path for path in source_dir.rglob("*") if path.is_file()):
+            digest.update(path.relative_to(source_dir).as_posix().encode())
+            digest.update(path.read_bytes())
+
+    marker = builder.app_build_dir_path / "PIN_SOURCE_CHECKOUT.sha256"
+    checkout_stamp = builder.app_build_dir_path / "CMD_CHECKOUT.done"
+    fingerprint = digest.hexdigest()
+    needs_checkout = (
+        force_checkout or not checkout_stamp.is_file() or not builder.app_src_dir_path.joinpath(".git").exists()
+        or not marker.is_file() or marker.read_text().strip() != fingerprint
+    )
+    if not needs_checkout and builder.app_version and COMMIT.fullmatch(builder.app_version):
+        checked_out = subprocess.run(
+            ["git", "rev-parse", TAG_CHECKOUT], cwd=builder.app_src_dir_path, capture_output=True, text=True
+        )
+        needs_checkout = (
+            checked_out.returncode != 0 or checked_out.stdout.strip().lower() != builder.app_version.lower()
+        )
+    if needs_checkout:
+        builder.do_env_setup()
+        try:
+            builder.init(False, False)
+            builder.checkout(False, True)
+            if builder.app_version and COMMIT.fullmatch(builder.app_version):
+                checked_out = subprocess.check_output(
+                    ["git", "rev-parse", TAG_CHECKOUT], cwd=builder.app_src_dir_path, text=True
+                ).strip()
+                if checked_out.lower() != builder.app_version.lower():
+                    raise ValueError(
+                        f"{builder.app_cfg_base_name}: checked out {checked_out}, expected {builder.app_version}"
+                    )
+            marker.write_text(fingerprint + "\n")
+        finally:
+            builder.undo_env_setup()
+    return builder.app_src_dir_path
 
 def verify_rockbuilder_config(rcb_cfg_reader):
     if rcb_cfg_reader:
@@ -989,6 +1044,52 @@ def main():
     # small delay to allow user to see env variable printouts before the build starts
     time.sleep(1)
 
+    version_overrides = {}
+    for item in app_list:
+        name = get_app_cfg_base_name_without_extension(item)
+        version_overrides[name] = args_dict.get(name.replace("-", "_") + "_version")
+
+    def make_pin_builder(name, version):
+        cfg_path = get_app_cfg_path(rock_builder_home_dir, name)
+        source_base = args.src_base_dir / name
+        preserve_source = False
+        if app_manager.config_info.is_app_config() and args.src_dir:
+            target_name = get_app_cfg_base_name_without_extension(app_list[0])
+            if name == target_name:
+                source_base = args.src_dir
+                preserve_source = True
+        builder = app_manager.get_rock_app_builder(
+            source_base, name, cfg_path, wheel_install_base_dir,
+            version, True, sdk_dir_name=sdk_dir_name, preserve_source_dir=preserve_source,
+        )
+        if builder is None:
+            raise ValueError(f"Could not create pin source builder for {name}")
+        return builder
+
+    def prepare_pin_source(name, version):
+        builder = make_pin_builder(name, version)
+        if args.single_phase:
+            source = builder.app_src_dir_path
+            stamp = builder.app_build_dir_path / "CMD_CHECKOUT.done"
+            marker = builder.app_build_dir_path / "PIN_SOURCE_CHECKOUT.sha256"
+            if not source.joinpath(".git").exists() or not stamp.is_file() or not marker.is_file():
+                raise ValueError(f"{name}: --single-phase requires a prepared pin source checkout: {source}")
+            return source
+        return prepare_pin_source_checkout(builder, force_checkout="checkout" in args.forced_phases)
+
+    pin_resolver = AppPinResolver(
+        lambda name: get_app_cfg_path(rock_builder_home_dir, name),
+        prepare_pin_source,
+        version_overrides,
+    )
+    if not is_clean_only(args):
+        for item in app_list:
+            name = get_app_cfg_base_name_without_extension(item)
+            pin_resolver.resolve(name)
+            cfg = app_builder.ConfigReader(get_app_cfg_path(rock_builder_home_dir, name))
+            if cfg.has_option("app_info", "APP_VERSION_FROM_PIN") and not args.single_phase:
+                prepare_pin_source(name, pin_resolver.resolved[name])
+
     if not app_manager.config_info.is_app_config():
         # process all apps specified in the core_project.pcfg
         if args.src_dir:
@@ -1003,7 +1104,10 @@ def main():
             prj_cfg_base_name = get_app_cfg_base_name_without_extension(prj_cfg_file)
             prj_version_keyword = prj_cfg_base_name + "_version"
             prj_version_keyword = prj_version_keyword.replace("-", "_")
-            version_override = args_dict[prj_version_keyword]
+            version_override = (
+                pin_resolver.resolved.get(prj_cfg_base_name) if not is_clean_only(args)
+                else args_dict[prj_version_keyword]
+            )
             # when issuing a command for all apps, we assume that the src_base_dir
             # is the base source directory under each project specific directory is checked out.
             prj_builder = app_manager.get_rock_app_builder(
@@ -1028,7 +1132,10 @@ def main():
         prj_cfg_base_name = get_app_cfg_base_name_without_extension(prj_cfg_file)
         prj_version_keyword = prj_cfg_base_name + "_version"
         prj_version_keyword = prj_version_keyword.replace("-", "_")
-        version_override = args_dict[prj_version_keyword]
+        version_override = (
+            pin_resolver.resolved.get(prj_cfg_base_name) if not is_clean_only(args)
+            else args_dict[prj_version_keyword]
+        )
         if args.src_dir:
             # source checkout dir = "--src-dir"
             prj_builder = app_manager.get_rock_app_builder(
