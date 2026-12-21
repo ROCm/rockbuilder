@@ -284,7 +284,7 @@ class CleanCommandTest(unittest.TestCase):
             "torch_nightly.cfg",
             "torchcodec_nightly.cfg",
             "torchvision_nightly.cfg",
-            "triton_nightly.cfg",
+            "triton_for_torch_nightly.cfg",
         )
         for config_name in config_names:
             with self.subTest(config_name=config_name):

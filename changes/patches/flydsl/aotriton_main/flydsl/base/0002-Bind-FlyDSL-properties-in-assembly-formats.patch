@@ -1,0 +1,124 @@
+From 44e472033a090f52b4c961cb50510a3440a8fc9f Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Thu, 3 Dec 2026 12:45:37 -0800
+Subject: [PATCH] flydsl: Fix dialect assembly errors on LLVM 24
+
+MLIR's strict property binding rejects assembly formats
+that leave inherent attributes unbound. LLVM 24 provides
+useStrictPropertiesInAssemblyFormat to select legacy
+handling, but LLVM 23 does not define that switch.
+
+- add prop-dict alongside attr-dict in the affected
+  Fly, FlyKtrace, and FlyROCDL operation formats
+- keep the same source compatible with LLVM 23 and 24
+- validate TableGen with the installed LLVM 23 and 24
+  SDKs
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ include/flydsl/Dialect/Fly/IR/FlyDialect.td |  2 +-
+ include/flydsl/Dialect/Fly/IR/FlyOps.td     |  4 ++--
+ include/flydsl/Dialect/FlyKtrace/IR/Ops.td  | 10 +++++-----
+ include/flydsl/Dialect/FlyROCDL/IR/Ops.td   |  2 +-
+ 4 files changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/include/flydsl/Dialect/Fly/IR/FlyDialect.td b/include/flydsl/Dialect/Fly/IR/FlyDialect.td
+index 6bde853..315fbb7 100644
+--- a/include/flydsl/Dialect/Fly/IR/FlyDialect.td
++++ b/include/flydsl/Dialect/Fly/IR/FlyDialect.td
+@@ -43,7 +43,7 @@ class Fly_EnumAttr<Fly_I32EnumAttr enumInfo, string attrMnemonic, list<Trait> tr
+ class Fly_Op<string mnemonic, list<Trait> traits = []> 
+     : Op<Fly_Dialect, mnemonic, traits> {
+   // set default assembly format
+-  let assemblyFormat = "`(` operands `)` attr-dict `:` functional-type(operands, results)";
++  let assemblyFormat = "`(` operands `)` prop-dict attr-dict `:` functional-type(operands, results)";
+ }
+ 
+ 
+diff --git a/include/flydsl/Dialect/Fly/IR/FlyOps.td b/include/flydsl/Dialect/Fly/IR/FlyOps.td
+index 6b16e0f..2824d43 100644
+--- a/include/flydsl/Dialect/Fly/IR/FlyOps.td
++++ b/include/flydsl/Dialect/Fly/IR/FlyOps.td
+@@ -350,7 +350,7 @@ def Fly_MakeCopyAtomOp : Fly_Op<"make_copy_atom", [Pure]> {
+   let arguments = (ins Variadic<AnyType>:$args, I32Attr:$valBits);
+   let results = (outs Fly_CopyAtom:$result);
+   let assemblyFormat = [{
+-    (`(` $args^ `:` type($args) `)`)? attr-dict `:` qualified(type($result))
++    (`(` $args^ `:` type($args) `)`)? prop-dict attr-dict `:` qualified(type($result))
+   }];
+   let builders = [
+     OpBuilder<(ins "::mlir::Type":$result, "int32_t":$valBits), [{
+@@ -468,7 +468,7 @@ def Fly_GemmOp : Fly_Op<"gemm", [AttrSizedOperandSegments]> {
+   let assemblyFormat = "`(` $mmaAtom `,` $d `,` custom<VariadicOperandGroup>($a) `,` "
+                        "custom<VariadicOperandGroup>($b) `,` $c `)` "
+                        "(`traversalLayout` `=` $traversalLayout^)? "
+-                       "attr-dict `:` functional-type(operands, results)";
++                       "prop-dict attr-dict `:` functional-type(operands, results)";
+ }
+ 
+ //===----------------------------------------------------------------------===//
+diff --git a/include/flydsl/Dialect/FlyKtrace/IR/Ops.td b/include/flydsl/Dialect/FlyKtrace/IR/Ops.td
+index 9b1bbd6..9cabce5 100644
+--- a/include/flydsl/Dialect/FlyKtrace/IR/Ops.td
++++ b/include/flydsl/Dialect/FlyKtrace/IR/Ops.td
+@@ -38,7 +38,7 @@ def FlyKtrace_MarkOp : FlyKtrace_Op<"mark"> {
+   let results = (outs);
+ 
+   let assemblyFormat = [{
+-    $event_name (`payload` $payload^ `:` type($payload))? attr-dict
++    $event_name (`payload` $payload^ `:` type($payload))? prop-dict attr-dict
+   }];
+ }
+ 
+@@ -55,7 +55,7 @@ def FlyKtrace_RangePushOp : FlyKtrace_Op<"range_push"> {
+   let results = (outs);
+ 
+   let assemblyFormat = [{
+-    $event_name (`payload` $payload^ `:` type($payload))? attr-dict
++    $event_name (`payload` $payload^ `:` type($payload))? prop-dict attr-dict
+   }];
+ }
+ 
+@@ -71,7 +71,7 @@ def FlyKtrace_RangePopOp : FlyKtrace_Op<"range_pop"> {
+   let results = (outs);
+ 
+   let assemblyFormat = [{
+-    (`payload` $payload^ `:` type($payload))? attr-dict
++    (`payload` $payload^ `:` type($payload))? prop-dict attr-dict
+   }];
+ }
+ 
+@@ -91,7 +91,7 @@ def FlyKtrace_RangeStartOp : FlyKtrace_Op<"range_start"> {
+   let results = (outs AnyType:$token);
+ 
+   let assemblyFormat = [{
+-    $event_name (`payload` $payload^ `:` type($payload))? attr-dict `->` type($token)
++    $event_name (`payload` $payload^ `:` type($payload))? prop-dict attr-dict `->` type($token)
+   }];
+ }
+ 
+@@ -114,7 +114,7 @@ def FlyKtrace_RangeStopOp : FlyKtrace_Op<"range_stop"> {
+   let results = (outs);
+ 
+   let assemblyFormat = [{
+-    $token `,` $event_name (`payload` $payload^ `:` type($payload))? attr-dict
++    $token `,` $event_name (`payload` $payload^ `:` type($payload))? prop-dict attr-dict
+     `:` type($token)
+   }];
+ }
+diff --git a/include/flydsl/Dialect/FlyROCDL/IR/Ops.td b/include/flydsl/Dialect/FlyROCDL/IR/Ops.td
+index 2b74506..875d8a6 100644
+--- a/include/flydsl/Dialect/FlyROCDL/IR/Ops.td
++++ b/include/flydsl/Dialect/FlyROCDL/IR/Ops.td
+@@ -44,7 +44,7 @@ class FlyROCDL_MakeTiledTdmAtomOp<string mnemonic>
+   let results = (outs AnyType:$atom, AnyType:$coordTensor);
+ 
+   let assemblyFormat = [{
+-    $tensor `,` $smemLayout `,` $tiler attr-dict `:` type(operands)
++    $tensor `,` $smemLayout `,` $tiler prop-dict attr-dict `:` type(operands)
+   }];
+ }
+ 
+-- 
+2.43.0
+

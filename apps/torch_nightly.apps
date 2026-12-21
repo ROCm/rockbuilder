@@ -1,9 +1,10 @@
 [apps]
 app_list=
     deps_common
-    flydsl
+    flydsl_for_aotriton_main
+    triton_for_aotriton_main
     aotriton_main
-    triton_nightly
+    triton_for_torch_nightly
     torch_nightly
     torchvision_nightly
     torchcodec_nightly

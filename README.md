@@ -433,7 +433,7 @@ This command executes only the install phase for a previously built PyTorch Audi
 >**Note:** PyTorch Audio requires PyTorch to be built and installed first.
 
 ```bash
-python rockbuilder.py --install apps/torchaudio.cfg
+python rockbuilder.py apps/torchaudio.cfg --install --single-phase
 ```
 
 ## Add a New Application to RockBuilder
@@ -472,3 +472,21 @@ By default the RockBuilder executes init, checkout, pre-configure, configure, po
 ```bash
 python rockbuilder.py --checkout apps/torch.cfg
 ```
+
+When a phase is selected, RockBuilder runs any incomplete earlier phases and
+stops after the selected phase. Add `--single-phase` to skip earlier phases.
+
+An application can select its Git revision from a pin file in another app's
+patched source tree:
+
+```ini
+[app_info]
+APP_VERSION_FROM_PIN=aotriton_main:third_party/flydsl-compiler.txt
+```
+
+RockBuilder checks out and patches `aotriton_main` before reading that file.
+References can chain through other app configs. Each pin must contain one exact
+40-character Git commit, either alone or in a PEP 508 `name @ git+URL@ref#commit`
+requirement. A Git URL in the pin must match the dependent app's `REPO_URL`.
+The checkout is refreshed when its version, config, or patches change. A
+command-line version override cannot be combined with `APP_VERSION_FROM_PIN`.
