@@ -4,27 +4,28 @@ Date: Sat, 05 Dec 2026 19:10:13 -0800
 Subject: [PATCH] amd-mesa: Enable hardware encoding and
  more decoding
 
-The SDK's bundled Mesa driver exposed decoding but no
-encoding entrypoints. Its LLVM shader compiler backend
-was also disabled. On CDNA GPUs such as gfx90a, Mesa's
-alternative ACO compiler is unsupported, so tiled
-readback failed with EIO and encoder buffer growth
-could assert when using an absent GPU command stream.
+- The SDK's bundled Mesa driver exposed decoding but no
+  encoding entrypoints. Its LLVM shader compiler
+  backend was also disabled. On CDNA GPUs such as
+  gfx90a, Mesa's alternative ACO compiler is
+  unsupported, so tiled readback failed with EIO and
+  encoder buffer growth could assert when using an
+  absent GPU command stream.
 
-Enable H.264, HEVC and AV1 encoding and additional
-decoding support, while building Mesa's LLVM backend
-against the matching SDK headers, tools and shared
-library when the SDK compiler target is enabled. This
-supplies the GPU helper shaders required by CDNA. The
-GPU and firmware still determine which codec profiles
-are available.
+- Enable H.264, HEVC and AV1 encoding and additional
+  decoding support, while building Mesa's LLVM backend
+  against the matching SDK headers, tools and shared
+  library when the SDK compiler target is enabled. This
+  supplies the GPU helper shaders required by CDNA. The
+  GPU and firmware still determine which codec profiles
+  are available.
 
-Enabling LLVM also requires the installed driver to
-find SDK LLVM at runtime. Link Mesa and libva with
-$ORIGIN:$ORIGIN/../../llvm/lib so neighboring SDK
-dependencies and the SDK LLVM library are found without
-LD_LIBRARY_PATH. These relative paths keep the complete
-SDK installation relocatable.
+- Enabling LLVM also requires the installed driver to
+  find SDK LLVM at runtime. Link Mesa and libva with
+  $ORIGIN:$ORIGIN/../../llvm/lib so neighboring SDK
+  dependencies and the SDK LLVM library are found
+  without LD_LIBRARY_PATH. These relative paths keep
+  the complete SDK installation relocatable.
 
 Details:
 - In the pinned Mesa versions, ACO supports Radeon GPUs
@@ -165,16 +166,16 @@ diff --git a/third-party/sysdeps/linux/amd-mesa/CMakeLists.txt b/third-party/sys
 
  # Meson does not consume CMake's dependency provider. Forward all declared
  # dependency pkg-config directories into both setup phases.
-@@ -72,6 +122,8 @@
-
- set(PATCH_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/../patch_source")
+@@ -99,6 +149,8 @@
+ endif()
+ message(STATUS "amd-mesa meson buildtype=${_meson_buildtype} debug=${_meson_debug} b_ndebug=${_meson_ndebug}")
 
 +# libva dlopens Mesa, so the driver needs its own path to SDK LLVM.
 +# Both setup phases preserve literal $ORIGIN to keep the SDK relocatable.
  add_custom_target(
    meson_build ALL
    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-@@ -86,7 +138,7 @@
+@@ -113,7 +165,7 @@
      # Step 1: Initial meson setup to download libva-2.22.0 subproject
      # This is required before patching because patch_source.sh modifies files in the libva subproject
      "${CMAKE_COMMAND}" -E env
@@ -183,7 +184,7 @@ diff --git a/third-party/sysdeps/linux/amd-mesa/CMakeLists.txt b/third-party/sys
        "CC=${_meson_cc}"
        "CXX=${_meson_cxx}"
        --
-@@ -108,9 +160,9 @@
+@@ -138,9 +190,9 @@
          -Dgles2=disabled
          -Dglvnd=disabled
          -Dglx=disabled
@@ -195,7 +196,7 @@ diff --git a/third-party/sysdeps/linux/amd-mesa/CMakeLists.txt b/third-party/sys
          -Dvulkan-drivers=
          -Dplatforms=
          -Dlibva:with_glx=no
-@@ -132,7 +184,7 @@
+@@ -162,7 +214,7 @@
      # Step 3: Reconfigure meson to build from patched source
      # This ensures the build system uses the modified source files
      "${CMAKE_COMMAND}" -E env
@@ -204,7 +205,7 @@ diff --git a/third-party/sysdeps/linux/amd-mesa/CMakeLists.txt b/third-party/sys
        "CC=${_meson_cc}"
        "CXX=${_meson_cxx}"
        --
-@@ -154,9 +206,9 @@
+@@ -187,9 +239,9 @@
          -Dgles2=disabled
          -Dglvnd=disabled
          -Dglx=disabled
@@ -216,7 +217,7 @@ diff --git a/third-party/sysdeps/linux/amd-mesa/CMakeLists.txt b/third-party/sys
          -Dvulkan-drivers=
          -Dplatforms=
          -Dlibva:with_glx=no
-@@ -177,7 +229,6 @@
+@@ -210,7 +262,6 @@
        "${MESON_BUILD}" install
    COMMAND
      "${CMAKE_COMMAND}" -E env
