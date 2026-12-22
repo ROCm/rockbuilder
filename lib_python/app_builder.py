@@ -12,6 +12,9 @@ from lib_python.utils import get_rocm_sdk_env_variables
 from lib_python.utils import printout_list_items
 from pathlib import Path, PurePosixPath
 import lib_python.rcb_constants as rcb_const
+from lib_python import app_packaging
+from lib_python.package_artifacts import current_package, existing_recipe_file, kpack_base_directory
+from lib_python.repo_management import get_wheel_install_base_dir
 
 
 def validate_app_config_name(config_path):
@@ -278,6 +281,9 @@ class RockProjectBuilder(configparser.ConfigParser):
         self.CMD_INSTALL      = self._get_cmd_phase_allowing_os_override(rcb_const.RCB__APP_CFG__KEY__CMD_INSTALL)
         self.CMD_POST_INSTALL = self._get_cmd_phase_allowing_os_override(rcb_const.RCB__APP_CFG__KEY__CMD_POST_INSTALL)
 
+        self.CMD_PACKAGE = self._get_cmd_phase_allowing_os_override(rcb_const.RCB__APP_CFG__KEY__CMD_PACKAGE)
+        self.completed_package = None
+
         self.app_root_dir_path = Path(rock_builder_root_dir)
         if self.provides_rocm_sdk:
             workspace_group = rcb_const.RCB__SDK_WORKSPACE_DIR_BASENAME
@@ -510,6 +516,8 @@ class RockProjectBuilder(configparser.ConfigParser):
         fname_arr = self._get_cmd_phase_stamp_filenames_for_pending_commands(cmd_phase_name,
                                            cmd_init_force_exec,
                                            cmd_any_force_exec)
+        # Any phase that actually runs invalidates the last package, including a retried install.
+        fname_arr.append(self._get_cmd_phase_stamp_filename(rcb_const.RCB__APP_CFG__KEY__CMD_PACKAGE))
         for fname in fname_arr:
             try:
                 fname.unlink(missing_ok=True)
@@ -680,6 +688,10 @@ class RockProjectBuilder(configparser.ConfigParser):
                 self._set_cmd_phase_done_on_success(res, phase_name)
         # cmd_install
         phase_name = rcb_const.RCB__APP_CFG__KEY__CMD_INSTALL
+        if self.CMD_INSTALL and rcb_const.RCB_CALLBACK__INSTALL_PYTHON_WHEEL in self.CMD_INSTALL.split():
+            # Older completed installs and new output directories may lack the wheel record used by packaging.
+            if not existing_recipe_file(self.app_repo, "installed-wheel.json").is_file():
+                cmd_any_force_exec = True
         res = self._is_cmd_phase_exec_required(phase_name, cmd_init_force_exec, cmd_any_force_exec)
         if res:
             res = self.app_repo.do_install(self.CMD_INSTALL)
@@ -691,6 +703,27 @@ class RockProjectBuilder(configparser.ConfigParser):
                 )
             self._save_rocm_sdk_build_config()
 
+
+    def package(self, cmd_init_force_exec: bool = False, cmd_any_force_exec: bool = True):
+        self.completed_package = None
+        if self.CMD_PACKAGE and self.provides_rocm_sdk:
+            self.app_repo.wheel_install_base_dir = get_wheel_install_base_dir(
+                self.package_output_base, self.resolved_rocm_sdk_install_dir, os.environ.get("RCB_AMDGPU_TARGETS"))
+        phase_name = rcb_const.RCB__APP_CFG__KEY__CMD_PACKAGE
+        if self.CMD_PACKAGE and not cmd_any_force_exec and self._get_cmd_phase_stamp_filename(phase_name).is_file():
+            kpack = self.CMD_PACKAGE.split()[0] in (app_packaging.SPLIT, app_packaging.SDK)
+            try:
+                dist, _ = current_package(self.app_repo, kpack=kpack, verify_contents=False)
+                if kpack:
+                    cmd_any_force_exec = dist != kpack_base_directory(self.app_repo).resolve() / self.app_name
+            except (FileNotFoundError, ValueError):
+                cmd_any_force_exec = True
+        if self._is_cmd_phase_exec_required(phase_name, cmd_init_force_exec, cmd_any_force_exec):
+            # Standalone packaging of prepared artifacts can start without a build stamp directory.
+            self.app_build_dir_path.mkdir(parents=True, exist_ok=True)
+            if self.CMD_PACKAGE:
+                self.completed_package = app_packaging.produce(self, self.CMD_PACKAGE)
+            self._set_cmd_phase_done_on_success(True, phase_name)
 
     def post_install(self, cmd_init_force_exec:bool, cmd_any_force_exec:bool):
         phase_name = rcb_const.RCB__APP_CFG__KEY__CMD_POST_INSTALL

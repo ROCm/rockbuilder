@@ -3,6 +3,7 @@
 import argparse
 import configparser
 import hashlib
+import importlib.metadata
 from email.errors import HeaderParseError
 from email.headerregistry import Address
 import sys
@@ -13,6 +14,7 @@ import math
 import shutil
 import subprocess
 import lib_python.app_builder as app_builder
+from lib_python import app_packaging
 from lib_python.pin_resolution import AppPinResolver, COMMIT
 import rockbuilder_cfg as rcb_cfg_writer
 import lib_python.rcb_cfg_reader as rcb_cfg_reader
@@ -22,7 +24,6 @@ from lib_python.utils import set_rocm_home_to_env_variables
 from lib_python.utils import install_rocm_sdk_from_python_wheels
 from lib_python.utils import get_rocm_sdk_env_variables
 from lib_python.utils import verify_env__python
-from lib_python.utils import get_python_wheel_rocm_sdk_gpu_list_str
 from lib_python.utils import get_os_memory_info
 from lib_python.repo_management import TAG_CHECKOUT, get_sdk_dir_name, get_wheel_install_base_dir
 from pathlib import Path, PurePosixPath
@@ -100,6 +101,11 @@ def get_app_or_app_list_config(rock_builder_home_dir: Path, fname: str):
         ret = app_builder.ConfigReader(cfg_path)
     return ret
 
+BUILD_PHASES = (
+    "init", "checkout", "hipify", "pre_config", "config", "post_config", "build", "install", "post_install", "package",
+)
+
+
 def create_argument_parser_with_basic_options(rock_builder_home_dir,
                                               default_src_base_dir: Path):
     # create an argument parser object
@@ -158,6 +164,11 @@ def create_argument_parser_with_basic_options(rock_builder_home_dir,
         default=False,
     )
     parser.add_argument(
+        "--package-index", action=argparse.BooleanOptionalAction,
+        help="Publish a local pip index for selected apps (default: when packaging produces wheels)",
+    )
+    parser.add_argument("--package", action="store_true", help="Rerun CMD_PACKAGE, the final phase of a normal build")
+    parser.add_argument(
         "--single-phase",
         action="store_true",
         help="Run only the selected phase, without earlier phases",
@@ -179,7 +190,7 @@ def create_argument_parser_with_basic_options(rock_builder_home_dir,
         "--output-dir",
         type=Path,
         help="Base directory for SDK- and GPU-specific wheel output",
-        default=rock_builder_home_dir / "packages" / "whl",
+        default=rock_builder_home_dir / "packages",
     )
     # add positional arguments not requiring a "--flag"
     parser.add_argument("config_file", type=str, help="Specify path to a app or app_list config file that specify which apps are build. For example: apps/pytorch.apps ")
@@ -225,26 +236,23 @@ def create_build_argument_parser(
     return parser
 
 
-def parse_build_arguments(parser):
-    args = parser.parse_args()
-    # Build phases run in dependency order. A selected phase normally
-    # includes every earlier phase, stopping before later phases.
-    # Keep this order aligned with the calls in do_therock().
-    phases = ("init", "checkout", "hipify", "pre_config", "config", "post_config", "build", "install", "post_install")
-    requested = [phase for phase in phases if getattr(args, phase)]
+def parse_build_arguments(parser, argv=None):
+    args = parser.parse_args(argv)
+    requested = [phase for phase in BUILD_PHASES if getattr(args, phase, False)]
     if args.single_phase and (len(requested) != 1 or args.clean):
         parser.error("--single-phase requires exactly one phase and cannot be used with --clean")
     args.forced_phases = frozenset(requested)
+    args.ran_package_phase = False
     args.cmd_init_force_exec = "init" in requested
     args.cmd_any_force_exec = bool(requested or args.clean)
+    args.index_only = getattr(args, "package_index", None) is True and not requested and not args.clean
     if requested and not args.single_phase:
-        last_phase = phases.index(requested[-1])
-        for phase in phases[: last_phase + 1]:
+        last_phase = BUILD_PHASES.index(requested[-1])
+        for phase in BUILD_PHASES[:last_phase + 1]:
             setattr(args, phase, True)
-    elif not requested and not args.clean:
-        for phase in phases:
+    elif not requested and not args.clean and not args.index_only:
+        for phase in BUILD_PHASES:
             setattr(args, phase, True)
-
     return args
 
 
@@ -253,18 +261,7 @@ def parse_build_arguments(parser):
 # Returns: True only for a clean-only invocation.
 # Example: "--clean" returns True while "--clean --build" returns False.
 def is_clean_only(args):
-    other_actions = (
-        args.init,
-        args.checkout,
-        args.hipify,
-        args.pre_config,
-        args.config,
-        args.post_config,
-        args.build,
-        args.install,
-        args.post_install,
-    )
-    ret = args.clean and not any(other_actions)
+    ret = args.clean and not any(getattr(args, phase, False) for phase in BUILD_PHASES)
     return ret
 
 
@@ -281,6 +278,9 @@ def printout_build_arguments(args):
     print("    build:        ", args.build)
     print("    install:      ", args.install)
     print("    post_install: ", args.post_install)
+    print("    package: ", args.package)
+    index_mode = "when packaging produces wheels" if args.package_index is None else args.package_index
+    print("    package_index: ", index_mode)
     print("Application: ", args.config_file)
 
 
@@ -307,49 +307,53 @@ def do_therock(prj_builder, args):
             clean_only = is_clean_only(args)
             if not clean_only:
                 prj_builder.do_env_setup()
-            forced_phases = getattr(args, "forced_phases", None)
+            try:
+                forced_phases = getattr(args, "forced_phases", None)
 
-            def force_phase(phase):
-                return args.cmd_any_force_exec if forced_phases is None else phase in forced_phases
+                def force_phase(phase):
+                    return args.cmd_any_force_exec if forced_phases is None else phase in forced_phases
 
-            # Init supplies variables needed by the normal phase sequence.
-            if not clean_only and (not getattr(args, "single_phase", False) or args.init):
-                prj_builder.printout("init")
-                prj_builder.init(
-                    force_phase("init"),
-                    False,
-                )
-            if args.clean:
-                prj_builder.printout("clean")
-                prj_builder.clean(args.cmd_init_force_exec, args.cmd_any_force_exec)
-            if args.checkout:
-                prj_builder.printout("checkout")
-                prj_builder.checkout(False, force_phase("checkout"))
-            if args.hipify:
-                prj_builder.printout("hipify")
-                prj_builder.hipify(False, force_phase("hipify"))
-            if args.pre_config:
-                prj_builder.printout("pre_config")
-                prj_builder.pre_config(False, force_phase("pre_config"))
-            if args.config:
-                prj_builder.printout("config")
-                prj_builder.config(False, force_phase("config"))
-            if args.post_config:
-                prj_builder.printout("post_config")
-                prj_builder.post_config(False, force_phase("post_config"))
-            if args.build:
-                prj_builder.printout("build")
-                prj_builder.build(False, force_phase("build"))
-            if args.install:
-                prj_builder.printout("install")
-                prj_builder.install(False, force_phase("install"))
-            if args.post_install:
-                prj_builder.printout("post_install")
-                prj_builder.post_install(False, force_phase("post_install"))
-            # in the end restore original environment variables
-            # so that they do not cause problem for next possible project handled
-            if not clean_only:
-                prj_builder.undo_env_setup()
+                # Init supplies variables needed by the normal phase sequence.
+                if not clean_only and (not getattr(args, "single_phase", False) or args.init):
+                    prj_builder.printout("init")
+                    prj_builder.init(
+                        force_phase("init"),
+                        False,
+                    )
+                if args.clean:
+                    prj_builder.printout("clean")
+                    prj_builder.clean(args.cmd_init_force_exec, args.cmd_any_force_exec)
+                if args.checkout:
+                    prj_builder.printout("checkout")
+                    prj_builder.checkout(False, force_phase("checkout"))
+                if args.hipify:
+                    prj_builder.printout("hipify")
+                    prj_builder.hipify(False, force_phase("hipify"))
+                if args.pre_config:
+                    prj_builder.printout("pre_config")
+                    prj_builder.pre_config(False, force_phase("pre_config"))
+                if args.config:
+                    prj_builder.printout("config")
+                    prj_builder.config(False, force_phase("config"))
+                if args.post_config:
+                    prj_builder.printout("post_config")
+                    prj_builder.post_config(False, force_phase("post_config"))
+                if args.build:
+                    prj_builder.printout("build")
+                    prj_builder.build(False, force_phase("build"))
+                if args.install:
+                    prj_builder.printout("install")
+                    prj_builder.install(False, force_phase("install"))
+                if args.post_install:
+                    prj_builder.printout("post_install")
+                    prj_builder.post_install(False, force_phase("post_install"))
+                if getattr(args, "package", False):
+                    prj_builder.printout("package")
+                    prj_builder.package(False, force_phase("package"))
+                    args.ran_package_phase = True
+            finally:
+                if not clean_only:
+                    prj_builder.undo_env_setup()
             #prj_builder.printout("done")
             print("Success: " + prj_builder.app_cfg_base_name)
             ret = True
@@ -850,7 +854,8 @@ def verify_rocm_sdk_install(rcb_cfg_reader, app_manager, rock_builder_home_dir):
                 arg_parser = create_build_argument_parser(rock_builder_home_dir,
                                     default_src_base_dir,
                                     app_list)
-                args = parse_build_arguments(arg_parser)
+                # SDK acquisition is a dependency build, independent of the requested app phases.
+                args = parse_build_arguments(arg_parser, [build_config])
                 do_therock(prj_builder, args)
                 rocm_home = prj_builder.resolved_rocm_sdk_install_dir
                 if rocm_home is None:
@@ -867,25 +872,10 @@ def verify_rocm_sdk_install(rcb_cfg_reader, app_manager, rock_builder_home_dir):
                 rocm_home = install_rocm_sdk_from_python_wheels(rcb_cfg_reader)
             else:
                 rocm_home = get_rocm_home_from_python_wheel_rocm_sdk()
-            if rocm_home:
-                set_rocm_home_to_env_variables(rocm_home.as_posix())
-                # set target GPUs to environment variable if not set earlier
-                if not "RCB_AMDGPU_TARGETS" in os.environ:
-                    # get list of gpus that are supported by the currently installed
-                    # python wheel based rocm sdk
-                    gpu_list_str = get_python_wheel_rocm_sdk_gpu_list_str()
-                    if gpu_list_str:
-                        print("python wheel rocm-sdk RCB_AMDGPU_TARGETS: " + gpu_list_str)
-                        os.environ["RCB_AMDGPU_TARGETS"] = gpu_list_str
-                    else:
-                        print("Python wheel based ROCM SDK install failed")
-                        print("Could not get a list of configured target GPUs.")
-                        print("   Python wheel server url: " + rocm_sdk_wheel_server_url)
-                        sys.exit(1)
-                else:
-                    print("Failed to install ROCM_SDK from python wheels")
-                    print("   Python wheel server url: " + rocm_sdk_wheel_server_url)
-                    sys.exit(1)
+            if not rocm_home:
+                raise RuntimeError(f"Could not locate the SDK installed from {rocm_sdk_wheel_server_url}")
+            set_rocm_home_to_env_variables(rocm_home.as_posix())
+            configure_gpu_targets_from_config(rcb_cfg_reader)
         else:
             if not "RCB_AMDGPU_TARGETS" in os.environ:
                 gpu_list_str = rcb_cfg_reader.get_configured_gpu_list_str()
@@ -997,7 +987,10 @@ def main():
                                     default_src_base_dir,
                                     app_list)
     args = parse_build_arguments(arg_parser)
-    if not is_clean_only(args):
+    existing_index = args.package_index and not args.forced_phases
+    if existing_index:
+        configure_gpu_targets_from_config(rcb_cfg_reader)
+    elif not is_clean_only(args):
         prepare_build_environment(
             rcb_cfg_reader,
             app_manager,
@@ -1007,10 +1000,19 @@ def main():
     rocm_home = os.environ.get(
         rcb_const.RCB__ENV_VAR__ROCM_SDK_ROCM_HOME_DIR
     )
+    if existing_index:
+        rocm_home = rcb_cfg_reader.get_configured_and_existing_rocm_sdk_home() or rocm_home
+        if not rocm_home and rcb_cfg_reader.get_python_wheel_rocm_sdk_server_url():
+            rocm_home = get_rocm_home_from_python_wheel_rocm_sdk()
+    sdk_wheel_version = None
+    if rocm_home and (existing_index or not is_clean_only(args)):
+        if rcb_cfg_reader.get_python_wheel_rocm_sdk_server_url():
+            sdk_wheel_version = importlib.metadata.version("rocm-sdk-core")
     wheel_install_base_dir = get_wheel_install_base_dir(
         args.output_dir,
         Path(rocm_home) if rocm_home else None,
         os.environ.get(rcb_const.RCB__ENV_VAR__AMDGPU_TARGETS),
+        sdk_wheel_version,
     )
 
     sdk_dir_name = None
@@ -1045,12 +1047,18 @@ def main():
     time.sleep(1)
 
     version_overrides = {}
+    selected_configs = {}
     for item in app_list:
         name = get_app_cfg_base_name_without_extension(item)
+        selected_configs[name] = str(item)
         version_overrides[name] = args_dict.get(name.replace("-", "_") + "_version")
 
+    def config_path(name):
+        ret = get_app_cfg_path(rock_builder_home_dir, selected_configs.get(name, name))
+        return ret
+
     def make_pin_builder(name, version):
-        cfg_path = get_app_cfg_path(rock_builder_home_dir, name)
+        cfg_path = config_path(name)
         source_base = args.src_base_dir / name
         preserve_source = False
         if app_manager.config_info.is_app_config() and args.src_dir:
@@ -1078,17 +1086,44 @@ def main():
         return prepare_pin_source_checkout(builder, force_checkout="checkout" in args.forced_phases)
 
     pin_resolver = AppPinResolver(
-        lambda name: get_app_cfg_path(rock_builder_home_dir, name),
+        config_path,
         prepare_pin_source,
         version_overrides,
     )
-    if not is_clean_only(args):
+    if not args.index_only and not is_clean_only(args):
         for item in app_list:
             name = get_app_cfg_base_name_without_extension(item)
             pin_resolver.resolve(name)
-            cfg = app_builder.ConfigReader(get_app_cfg_path(rock_builder_home_dir, name))
+            cfg = app_builder.ConfigReader(config_path(name))
             if cfg.has_option("app_info", "APP_VERSION_FROM_PIN") and not args.single_phase:
                 prepare_pin_source(name, pin_resolver.resolved[name])
+
+    index_builders = []
+    index_enabled = args.package if args.package_index is None else args.package_index
+
+    def process_app(builder):
+        builder.package_output_base = args.output_dir
+        builder.sdk_wheel_version = sdk_wheel_version
+        if builder.provides_rocm_sdk and (args.package_index or (args.package and builder.CMD_PACKAGE)):
+            if existing_index and rocm_home:
+                sdk = Path(rocm_home)
+            elif args.single_phase and args.package and os.environ.get("RCB_PACKAGE_THEROCK_BUILD"):
+                sdk_home = rcb_cfg_reader.get_configured_and_existing_rocm_sdk_home() or rocm_home
+                if not sdk_home:
+                    raise ValueError("Packaging prepared SDK artifacts requires the matching installed ROCm SDK")
+                sdk = Path(sdk_home)
+                builder.resolved_rocm_sdk_install_dir = sdk
+            elif args.single_phase:
+                sdk = builder._resolve_rocm_sdk_install_dir()
+            else:
+                sdk = None
+            if sdk:
+                builder.app_repo.wheel_install_base_dir = get_wheel_install_base_dir(
+                    args.output_dir, sdk, os.environ.get("RCB_AMDGPU_TARGETS"))
+        if not args.index_only:
+            do_therock(builder, args)
+        if index_enabled and builder.is_build_enabled_on_current_os():
+            index_builders.append(builder)
 
     if not app_manager.config_info.is_app_config():
         # process all apps specified in the core_project.pcfg
@@ -1124,7 +1159,7 @@ def main():
                 print("Error, could not get a project builder")
                 sys.exit(1)
             else:
-                do_therock(prj_builder, args)
+                process_app(prj_builder)
     else:
         # process only a single project cfg file
         # argparser --> Keyword for parameter "--my-project-version=xyz" = "my_app_version"
@@ -1161,10 +1196,17 @@ def main():
                 preserve_source_dir=bool(args.src_dir),
             )
         if prj_builder:
-            do_therock(prj_builder, args)
+            process_app(prj_builder)
         else:
             print("Error, failed to find the target project.")
             sys.exit(1)
+
+    if "package" in args.forced_phases and not args.ran_package_phase:
+        raise ValueError("No application ran the package phase")
+
+    if index_enabled:
+        app_packaging.publish_selected_index(index_builders, force=args.package_index is True)
+
 
 if __name__ == "__main__":
     main()

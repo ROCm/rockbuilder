@@ -1,4 +1,5 @@
 import sys
+from string import Template
 import os
 import platform
 import ast
@@ -6,6 +7,18 @@ import subprocess
 import configparser
 import lib_python.rcb_constants as rcb_const
 from pathlib import Path, PurePosixPath
+
+def run_hook(command, cwd, env=None):
+    """Run a recipe hook in its designated environment and stop on the first failure."""
+    if os.name == "nt":
+        # Recipe lines are separate cmd.exe commands. Join them to propagate failure.
+        script = " && ".join(line.strip() for line in command.splitlines() if line.strip())
+        script = Template(script).safe_substitute(os.environ if env is None else env)
+        args = [os.environ["COMSPEC"], "/d", "/c", script]
+    else:
+        args = ["bash", "-e", "-o", "pipefail", "-c", command]
+    subprocess.run(args, cwd=cwd, env=env, check=True)
+
 
 def truncate_string(s, max_b_cnt):
     if s:

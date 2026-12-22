@@ -1,0 +1,64 @@
+From bc2a217b1582db081eaa7ed6ab21967a66214196 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Tue, 22 Dec 2026 00:03:15 -0800
+Subject: [PATCH] Install kpack wheel tools in the
+ development SDK
+
+- Ship the Python tools from the same rocm-systems
+  revision as the kpack runtime.
+- Include bootstrap target metadata and its project
+  files so offline users can build the matching wheel.
+- Put the tools in the core-kpack dev artifact for
+  native and wheel-installed SDKs.
+
+Tools used:
+- Codex: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ core/CMakeLists.txt             |  1 +
+ core/artifact-core-kpack.toml   |  1 +
+ core/post_hook_rocm-kpack.cmake | 18 ++++++++++++++++++
+ 3 files changed, 20 insertions(+)
+ create mode 100644 core/post_hook_rocm-kpack.cmake
+
+diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
+index 74312a9..eed1adf 100644
+--- a/core/CMakeLists.txt
++++ b/core/CMakeLists.txt
+@@ -31,2 +31,3 @@ therock_cmake_subproject_declare(rocm-kpack
+   EXTERNAL_SOURCE_DIR "${THEROCK_ROCM_SYSTEMS_SOURCE_DIR}/shared/kpack"
++  ADDITIONAL_SOURCE_INPUTS "${THEROCK_ROCM_SYSTEMS_SOURCE_DIR}/python/rocm-bootstrap"
+   BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/rocm-kpack"
+diff --git a/core/artifact-core-kpack.toml b/core/artifact-core-kpack.toml
+index c731951..d16ab35 100644
+--- a/core/artifact-core-kpack.toml
++++ b/core/artifact-core-kpack.toml
+@@ -3,2 +3,3 @@
+ [components.dev."core/rocm-kpack/stage"]
++include = ["share/rocm-kpack/**", "share/rocm-bootstrap/**"]
+ [components.lib."core/rocm-kpack/stage"]
+diff --git a/core/post_hook_rocm-kpack.cmake b/core/post_hook_rocm-kpack.cmake
+new file mode 100644
+index 0000000..f00fea7
+--- /dev/null
++++ b/core/post_hook_rocm-kpack.cmake
+@@ -0,0 +1,18 @@
++# Copyright Advanced Micro Devices, Inc.
++# SPDX-License-Identifier: MIT
++
++# Keep the Python tools private to the SDK. Their target definitions must
++# match the rocm-systems revision that supplied the runtime and compiler inputs.
++install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/python/rocm_kpack"
++  DESTINATION share/rocm-kpack/python COMPONENT rocm-kpack-python
++  FILES_MATCHING PATTERN "*.py" PATTERN "__pycache__" EXCLUDE)
++install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
++  DESTINATION share/rocm-kpack COMPONENT rocm-kpack-python)
++
++# Preserve the upstream bootstrap project layout for offline wheel builds.
++set(_bootstrap "${THEROCK_ROCM_SYSTEMS_SOURCE_DIR}/python/rocm-bootstrap")
++install(DIRECTORY "${_bootstrap}/python/rocm_bootstrap"
++  DESTINATION share/rocm-bootstrap/python COMPONENT rocm-kpack-python
++  FILES_MATCHING PATTERN "*.py" PATTERN "__pycache__" EXCLUDE)
++install(FILES "${_bootstrap}/pyproject.toml" "${_bootstrap}/README.md"
++  DESTINATION share/rocm-bootstrap COMPONENT rocm-kpack-python)

@@ -49,6 +49,18 @@ class SdkWorkspaceTest(unittest.TestCase):
         self.assertEqual(builder.app_src_dir_path, self.src_root / "sdk_a" / "demo")
         self.assertEqual(builder.app_build_dir_path, self.build_root / "sdk_a" / "demo")
 
+    def test_package_stamp_without_a_command(self):
+        builder = self.builder()
+        stamp = builder.app_build_dir_path / "CMD_PACKAGE.done"
+        with mock.patch("lib_python.app_packaging.produce") as produce:
+            builder.package(False, True)
+            self.assertEqual(stamp.read_bytes(), b"")
+            os.utime(stamp, (1000, 1000))
+            builder.package(False, False)
+            self.assertEqual(stamp.stat().st_mtime, 1000)
+            self.assertIsNone(builder.completed_package)
+            produce.assert_not_called()
+
     def test_explicit_no_is_sdk_consumer(self):
         self.assertFalse(self.builder(cfg=self.config("consumer", False)).provides_rocm_sdk)
 
@@ -113,6 +125,22 @@ class SdkWorkspaceTest(unittest.TestCase):
         self.builder("sdk_a").clean(False, False)
         self.assertFalse(a._get_cmd_phase_stamp_filename("CMD_BUILD").exists())
         self.assertTrue(b._get_cmd_phase_stamp_filename("CMD_BUILD").exists())
+
+    def test_package_stamp_is_reused_and_invalidated_by_install(self):
+        builder = self.builder()
+        builder.cmd_execution_dir = self.root
+        builder.CMD_PACKAGE = 'echo output > "$RCB_PACKAGE_DIR/artifact"'
+        stamp = builder._get_cmd_phase_stamp_filename("CMD_PACKAGE")
+        builder.package(False, True)
+        self.assertTrue(stamp.exists())
+        first = builder.completed_package[0]
+        builder.package(False, False)
+        self.assertIsNone(builder.completed_package)
+        (first / "artifact").unlink()
+        builder.package(False, False)
+        self.assertNotEqual(builder.completed_package[0], first)
+        builder.install(False, True)
+        self.assertFalse(stamp.exists())
 
     def test_exact_source_override_for_both_provider_and_consumer(self):
         source = self.root / "exact_checkout"

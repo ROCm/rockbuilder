@@ -249,21 +249,28 @@ app_list=
 
 Applications are built and installed in the listed order above. Each application will be installed into the currently active Python virtual environment. Any additional libraries or executables built by CMake will be installed to the configured ROCm SDK.
 
-Built Python wheels are copied below `packages/whl` using this layout:
+### Package directory layout
 
-```text
-<SDK_DIR_NAME>/<gpu-targets>/<application>/<wheel>
+RockBuilder exports the original wheel during install. If a recipe defines a package command, RockBuilder runs it
+after post-install. When packaging produces a wheel, RockBuilder publishes the pip index after all selected recipes
+succeed. When two checkouts share an `--output-dir`, run their package and index phases one at a time for the same
+SDK and GPU targets.
+
+- `packages/<sdk>/whl-multiarch/<targets>/<app>/` holds the original wheels.
+- `packages/<sdk>/whl/<targets>/<app>/` holds the packaged wheels. For a split application wheel, this includes
+  the host wheel and one device wheel per GPU target.
+- `packages/<sdk>/whl/<targets>/index.html` is the pip index. Pass its containing directory, including the
+  trailing `/`, as `--index-url`.
+
+`<sdk>` is the sanitized name of the resolved SDK installation directory (`ROCM_HOME`). `<targets>` combines the
+sorted GPU targets, for example `gfx1100_gfx90a`. Existing wheel directories stay in place.
+
+From the RockBuilder checkout, this example installs torchvision and its `gfx90a` device wheel from the local index.
+
+```bash
+python -m pip install --index-url "file://$PWD/packages/rocm_dev_10_1_0_4144ab3/whl/gfx90a/" \
+    'torchvision[device-gfx90a]'
 ```
-
-For example:
-
-```text
-packages/whl/rocm_dev_10_1_0_4144ab3/gfx90a/torch/torch-....whl
-```
-
-`<SDK_DIR_NAME>` is the sanitized name of the resolved SDK installation
-directory (`ROCM_HOME`). GPU targets are sorted and combined into one directory name for
-multi-GPU builds. Existing wheel directories are not migrated.
 
 ## Build Applications One By One
 
@@ -395,7 +402,7 @@ python rockbuilder.py --checkout --src-base-dir custom_src_location apps/torch_r
 ### Build and Install Python Wheel to a Custom Directory
 
 This command builds and installs only PyTorch Audio and uses `test` instead of
-the default `packages/whl` directory as the artifact output base.
+the default `packages` directory as the artifact output base.
 
 >**Note:** PyTorch Audio requires PyTorch to be built and installed first.
 
@@ -406,7 +413,7 @@ python rockbuilder.py apps/torchaudio.cfg --output-dir test
 The resulting wheel is copied to:
 
 ```text
-test/<SDK_DIR_NAME>/<gpu-targets>/torchaudio/<wheel>
+test/<SDK_DIR_NAME>/whl-multiarch/<gpu-targets>/torchaudio/<wheel>
 ```
 
 ### Checkout the Source Code of a Single Application to a Custom Directory
@@ -467,7 +474,9 @@ specific project, including:
 - install
 - post-install
 
-By default the RockBuilder executes init, checkout, pre-configure, configure, post-configure, build, install, and post-install phases for the application. You can override this by specifying the desired command phase. For example:
+A normal build runs through install and post-install, then runs the recipe's package command when one is defined.
+For example, `./rockbuilder.py apps/therock_dev.cfg` builds and installs the native SDK and then packages its wheels.
+Select a phase to stop earlier:
 
 ```bash
 python rockbuilder.py --checkout apps/torch.cfg
