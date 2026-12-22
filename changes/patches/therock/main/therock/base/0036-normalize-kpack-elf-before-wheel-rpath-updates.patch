@@ -1,0 +1,48 @@
+From 77ef3ac1ccf5a628c2d63f9e732289b7df659632 Mon Sep 17 00:00:00 2001
+From: Mika Laitio <mika.laitio@amd.com>
+Date: Mon, 21 Dec 2026 23:47:33 -0800
+Subject: [PATCH] Normalize kpack ELFs before updating
+ SDK wheel RPATHs
+
+The PyPI patchelf wheel can leave the program header
+table outside a load segment in SDK wheels.
+
+Reason:
+- Kpack can relocate the program header table and
+  leave sections unaligned before RPATHs grow.
+
+Fix:
+- Let the SDK packager use a supplied llvm-objcopy
+  on staged kpack ELFs before rewriting their RPATHs.
+- Restrict normalization to binaries with a
+  .rocm_kpack_ref section.
+
+Testing
+- Inspect packaged ELF program headers with readelf.
+
+Tools used:
+- Codex: GPT-6
+
+Signed-off-by: Mika Laitio <mika.laitio@amd.com>
+---
+ build_tools/_therock_utils/py_packaging.py | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/build_tools/_therock_utils/py_packaging.py b/build_tools/_therock_utils/py_packaging.py
+index 1ed6013..6789dc5 100644
+--- a/build_tools/_therock_utils/py_packaging.py
++++ b/build_tools/_therock_utils/py_packaging.py
+@@ -33,2 +33,3 @@ if not is_windows:
+     # types are generally known from file extensions there.
++    from elftools.elf.elffile import ELFFile
+     import magic
+@@ -561,2 +562,9 @@ class PopulatedDistPackage:
+             if file_type == "exe" or file_type == "so":
++                # Some patchelf builds cannot grow RPATHs on kpack's relocated program headers.
++                objcopy = os.environ.get("THEROCK_PACKAGING_KPACK_OBJCOPY")
++                if objcopy:
++                    with dest_path.open("rb") as stream:
++                        has_kpack_ref = ELFFile(stream).get_section_by_name(".rocm_kpack_ref") is not None
++                    if has_kpack_ref:
++                        subprocess.run([objcopy, dest_path], check=True)
+                 self._extend_rpath(dest_path)

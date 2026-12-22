@@ -393,14 +393,12 @@ CMD_INSTALL = RCB_CALLBACK__INSTALL_PYTHON_WHEEL ${RCB_APP_SRC_DIR}/py/dist
 The default wheel output layout is:
 
 ```text
-packages/whl/<SDK_DIR_NAME>/<gpu-targets>/<application>/<wheel>
+packages/<SDK_DIR_NAME>/whl-multiarch/<gpu-targets>/<application>/<wheel>
 ```
 
 `<SDK_DIR_NAME>` is the sanitized name of the resolved SDK installation directory, such as
 `rocm_dev_10_1_0_4144ab3`. `<gpu-targets>` contains the sorted build targets.
-The `--output-dir` option changes only the output base; RockBuilder still adds
-the SDK, GPU, and application directories. Existing wheel directories are not
-migrated.
+Set `--output-dir` to replace the `packages` directory.
 
 ### CMake Build Support
 
@@ -415,3 +413,112 @@ Example:
 ```
 CMD_CMAKE_CONFIG=-DCMAKE_INSTALL_PREFIX=${ROCM_HOME} ${RCB_APP_SRC_DIR}
 ```
+
+## Packaging applications and the ROCm SDK
+
+A normal build runs the package phase after install and post-install succeed. A recipe can define `CMD_PACKAGE`,
+`CMD_PACKAGE_LINUX`, or `CMD_PACKAGE_WINDOWS`. RockBuilder writes `CMD_PACKAGE.done` when the phase succeeds, including
+when the recipe has no package command. In that case, the phase produces no artifacts.
+Use `--package` to force packaging or `--single-phase --package` to package previously built inputs.
+
+The Linux `torchcodec_nightly`, `torchvision_nightly`, and `torchvision_28` recipes use these commands:
+
+```ini
+CMD_INSTALL = RCB_CALLBACK__INSTALL_PYTHON_WHEEL ${RCB_APP_SRC_DIR}/dist
+CMD_PACKAGE_LINUX = RCB_CALLBACK__KPACK_SPLIT_PYTHON_WHEEL
+```
+
+Install still places the unsplit wheel in the build environment for dependent applications. It also records the
+exported filename, SHA-256, source revision, recipe version and Python ABI. A normal build reruns wheel install
+when its record is missing. To run the two phases separately in an activated RockBuilder environment:
+
+```bash
+./rockbuilder.py apps/torchvision_nightly.cfg --single-phase --install
+./rockbuilder.py apps/torchvision_nightly.cfg --single-phase --package
+```
+
+The bare split callback uses `<APP_NAME>/` as its wheel overlay root and `amd-<APP_NAME>-device` as its device
+package prefix. For example, `APP_NAME=torchcodec` produces `amd-torchcodec-device-gfx1100` for `gfx1100`.
+The optional arguments are `[OVERLAY_ROOT [DEVICE_PREFIX]] [--wheel-type PRESET]`. Supply the overlay root if the
+wheel's import directory differs from `APP_NAME`. The `torch_nightly` recipe passes `--wheel-type torch-fat`
+to select the PyTorch preset with the default names. The splitter uses the SDK's `llvm/bin/clang-offload-bundler`.
+For an SDK selected through RockBuilder's wheel-server configuration, device wheels depend on the installed
+`rocm-sdk-core` version's matching `rocm-sdk-device-<target>`. The export directory includes the SDK version
+because wheel SDKs share an install basename.
+Kpack generates device extras and any shared family wheels. RockBuilder checks target coverage and wheel RECORDs.
+
+Application packaging uses the wheel splitter from `<sdk>/share/rocm-kpack/python` and the matching GPU target
+definitions from `<sdk>/share/rocm-bootstrap/python`. TheRock installs both in the native development SDK and the
+`rocm-sdk-devel` wheel when kpack is enabled. The `therock_dev` recipe carries this install rule.
+RockBuilder writes the pip index. Application packaging works without a TheRock checkout.
+
+Initialize the RockBuilder environment, or run `python -m pip install -r requirements.txt` in an existing one.
+The Linux requirements install the patchelf wheel used for SDK packaging.
+The tools use the active RockBuilder Python interpreter. `RCB_PACKAGE_PYTHON` can select a separate interpreter
+with the same packaging dependencies. Split wheels declare a dependency on `rocm-bootstrap`. To prepare its
+matching wheel offline, set `ROCM_HOME` to the SDK prefix (`rocm-sdk path --root` for a wheel installation),
+then copy the project to a writable directory and build it:
+
+```bash
+bootstrap_build=$(mktemp -d)
+cp -R "$ROCM_HOME/share/rocm-bootstrap" "$bootstrap_build/"
+python -m pip wheel --no-index --no-deps --no-build-isolation "$bootstrap_build/rocm-bootstrap" -w ./packages/bootstrap
+```
+
+Pass `--find-links ./packages/bootstrap` to pip when installing the split wheels offline.
+
+To split a previously installed nightly torch wheel and publish its index:
+
+```bash
+./rockbuilder.py apps/torch_nightly.cfg --single-phase --package
+```
+
+To package the SDK itself, the `therock_dev` recipe runs the `therock-artifacts` CMake target and invokes
+`build_tools/build_python_packages.py` from the TheRock checkout for that build. The checkout supplies the SDK
+wheel templates, target definitions, and selector. The packager uses the SDK's `llvm-objcopy` on staged kpack
+ELFs before the patchelf wheel updates their RPATHs.
+
+```bash
+./rockbuilder.py apps/therock_dev.cfg --single-phase --package
+```
+
+To reuse already-built artifacts, point `RCB_PACKAGE_THEROCK_BUILD` at the directory containing `artifacts/`
+and `rcb_therock.txt`. Pass `--src-dir` if the matching checkout is outside the configured source directory:
+
+```bash
+RCB_PACKAGE_THEROCK_BUILD=/path/to/prepared-build ./rockbuilder.py apps/therock_dev.cfg \
+    --src-dir /path/to/TheRock --single-phase --package
+```
+
+RockBuilder checks the build record against the installed SDK and validates the targets and commit in the artifact
+manifest. SDK wheel versions default to the installed ROCm version plus the build hash. Set `RCB_SDK_PACKAGE_VERSION`
+to override the PEP 440 version. The TheRock source and artifact requirements apply only to SDK packaging.
+
+### Publish a local index
+
+When any selected recipe produces a wheel during packaging, RockBuilder publishes one local pip index after
+all requested recipes succeed. The index covers the input `.cfg` or the full `.apps` list. Recipes with a package
+hook contribute their packaged Python distributions. Other recipes contribute the wheel recorded by their install
+callback. If packaging produces only native artifacts or source archives, the existing index stays in place.
+
+Use `--package --no-package-index` to skip publication. Use `--package-index` alone to rebuild the index from
+recorded outputs, or pair it with a phase to force publication after that phase. Provide third-party dependencies
+through pip as usual.
+
+```bash
+./rockbuilder.py apps/torch_nightly.apps --package-index
+python -m pip install --index-url "file://$PWD/packages/<sdk>/whl/<targets>/" \
+    'torchvision[device-gfx1100]==<version>'
+```
+
+With the default output base, the following paths are relative to `packages/<sdk>/`:
+
+- `whl-multiarch/<targets>/<app>/` contains the original wheels. Each recipe records its input in
+  `<recipe>/installed-wheel.json`.
+- `whl/<targets>/<app>/` contains the packaged wheels and, for TheRock, the SDK selector archive.
+  The `.rockbuilder-packages.json` file records the filenames and checksums for each recipe. Recipes for the same
+  app can share an identical wheel or publish different versions. A filename with conflicting contents fails packaging.
+- `whl/<targets>/` is the pip index URL. Its `index.html` links to a page for each normalized distribution name.
+  Each project page links to its selected wheels or source archives.
+
+For a native app, define a shell command that writes its distributable files below `${RCB_PACKAGE_DIR}`.

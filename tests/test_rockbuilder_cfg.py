@@ -391,6 +391,7 @@ class ConfigStampInvalidationTest(unittest.TestCase):
                 rcb_const.RCB__APP_CFG__KEY__CMD_INSTALL,
                 rcb_const.RCB__APP_CFG__KEY__CMD_CMAKE_INSTALL,
                 rcb_const.RCB__APP_CFG__KEY__CMD_POST_INSTALL,
+                rcb_const.RCB__APP_CFG__KEY__CMD_PACKAGE,
             ]
             phase_stamps = []
             init_stamps = []

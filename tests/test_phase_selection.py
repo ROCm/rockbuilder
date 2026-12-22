@@ -6,7 +6,7 @@ from rockbuilder import do_therock, parse_build_arguments
 
 
 PHASES = (
-    "init", "checkout", "hipify", "pre_config", "config", "post_config", "build", "install", "post_install"
+    "init", "checkout", "hipify", "pre_config", "config", "post_config", "build", "install", "post_install", "package"
 )
 
 
@@ -17,6 +17,34 @@ class PhaseSelectionTest(unittest.TestCase):
         parser = mock.Mock()
         parser.parse_args.return_value = Namespace(**values)
         return parse_build_arguments(parser)
+
+    def test_default_build_runs_package_after_post_install(self):
+        args = self.parse()
+        builder = mock.Mock(app_cfg_base_name="demo")
+        do_therock(builder, args)
+        self.assertEqual([call[0] for call in builder.method_calls if call[0] in PHASES], list(PHASES))
+        builder.package.assert_called_once_with(False, False)
+
+    def test_install_failure_stops_default_packaging(self):
+        for phase in ("install", "post_install"):
+            with self.subTest(phase=phase):
+                builder = mock.Mock()
+                getattr(builder, phase).side_effect = SystemExit(1)
+                with self.assertRaises(SystemExit):
+                    do_therock(builder, self.parse())
+                builder.package.assert_not_called()
+
+    def test_default_build_without_package_command_succeeds(self):
+        builder = mock.Mock(app_cfg_base_name="demo")
+        builder.CMD_PACKAGE = None
+        self.assertTrue(do_therock(builder, self.parse()))
+        builder.package.assert_called_once_with(False, False)
+
+    def test_requested_install_stops_at_install(self):
+        args = self.parse(("install",))
+        self.assertTrue(args.install)
+        self.assertFalse(args.post_install)
+        self.assertFalse(args.package)
 
     def test_pre_config_runs_prerequisites_and_stops(self):
         args = self.parse(("pre_config",))

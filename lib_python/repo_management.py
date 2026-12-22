@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse, urlunparse, quote
 import subprocess
 import lib_python.rcb_constants as rcb_const
+from lib_python.package_artifacts import copy_wheel, record_installed_wheel
 from lib_python.utils import truncate_string
 
 TAG_CHECKOUT = "RCB_TAG_CHECKOUT"
@@ -74,10 +75,16 @@ def get_wheel_install_base_dir(
     output_dir: Path,
     rocm_home: Path | None,
     gpu_targets: str | list[str] | None,
+    sdk_wheel_version: str | None = None,
 ) -> Path:
+    sdk = get_sdk_dir_name(rocm_home)
+    if sdk_wheel_version:
+        # Wheel SDKs of different versions all use the same _rocm_sdk_devel basename.
+        sdk += "-" + _sanitize_artifact_path_component(sdk_wheel_version)
     ret = (
         Path(output_dir)
-        / get_sdk_dir_name(rocm_home)
+        / sdk
+        / rcb_const.RCB__WHEEL_MULTIARCH_DIR_BASENAME
         / get_gpu_artifact_id(gpu_targets)
     )
     return ret
@@ -283,21 +290,25 @@ class RockProjectRepo:
         return ret
 
     # 1) search the latest wheel file from certain directory
-    # 2) copy wheel below the configured packages/whl directory
+    # 2) copy wheel below the configured wheel output directory
     # 3) install wheel to current python environment
     def _handle_RCB_CALLBACK__INSTALL_PYTHON_WHEEL(self, CMD_INSTALL):
-        ret = True
-        CMD_INSTALL_arr = CMD_INSTALL.split()
+        ret = False
+        CMD_INSTALL_arr = CMD_INSTALL.split(maxsplit=1)
         # wheels will be installed to appname specific subfolder under base install dir
         wheel_install_target_dir = self.wheel_install_base_dir / self.app_name
         print("len(CMD_INSTALL_arr): " + str(len(CMD_INSTALL_arr)))
         if len(CMD_INSTALL_arr) == 2:
-            wheel_search_path = CMD_INSTALL_arr[1]
+            wheel_search_path = CMD_INSTALL_arr[1].strip().strip('"')
             wheel_search_path = self._replace_env_variables(wheel_search_path)
             print("wheel_search_path: " + wheel_search_path)
-            print("wheel_install_dir: " + wheel_install_target_dir.resolve().as_posix())
-            # 1) search the wheel
-            latest_whl = self._get_latest_file(wheel_search_path, "*.whl")
+            try:
+                print("wheel_install_dir: " + wheel_install_target_dir.resolve().as_posix())
+                # 1) search the wheel
+                latest_whl = self._get_latest_file(wheel_search_path, "*.whl")
+            except (OSError, RuntimeError, ValueError) as error:
+                print(error)
+                latest_whl = None
             if latest_whl:
                 # shutil.copy will throw exception in error cases
                 try:
@@ -308,24 +319,27 @@ class RockProjectRepo:
                         wheel_install_target_dir.mkdir(parents=True, exist_ok=True)
                     ret = wheel_install_target_dir.is_dir()
                     if ret:
-                        shutil.copy2(latest_whl, wheel_install_target_dir)
+                        digest = copy_wheel(Path(latest_whl), wheel_install_target_dir)
                     # 3) install wheel
                     os.environ["PIP_BREAK_SYSTEM_PACKAGES"] = "1"
                     # res = subprocess.call([ "pip", "install", latest_whl])
-                    inst_cmd = "pip uninstall -y " + latest_whl
+                    wheel_arg = shlex.quote(latest_whl) if os.name == "posix" else f'"{latest_whl}"'
+                    inst_cmd = "pip uninstall -y " + wheel_arg
                     # we do not check the uninstall fails by purpose because the
                     # reason for failure is most likely that the previous version of wheel
                     # is not installed. But in cases that we do multiple builds for same
                     # wheel version with little changes, we need to do the uninstall first
                     # before we do the install for the package with same wheel version.
                     self._exec_subprocess_cmd(inst_cmd, self.app_exec_dir)
-                    inst_cmd = "pip install " + latest_whl
+                    inst_cmd = "pip install " + wheel_arg
                     ret = self._exec_subprocess_cmd(inst_cmd, self.app_exec_dir)
                     if not ret:
                         print("Install failed for " + self.app_cfg_name)
                         print("Failed command: " + CMD_INSTALL)
                         ret = False
-                except:
+                    else:
+                        record_installed_wheel(self, Path(latest_whl).name, digest)
+                except Exception:
                     print("Python wheel copy or install failed for project: " +
                           self.app_cfg_name)
                     ret = False

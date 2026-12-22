@@ -142,6 +142,7 @@ def invalidate_therock_phase_stamps(build_root_dir=None):
         rcb_const.RCB__APP_CFG__KEY__CMD_INSTALL,
         rcb_const.RCB__APP_CFG__KEY__CMD_CMAKE_INSTALL,
         rcb_const.RCB__APP_CFG__KEY__CMD_POST_INSTALL,
+        rcb_const.RCB__APP_CFG__KEY__CMD_PACKAGE,
     ]
     for config_name in discover_therock_build_configs():
         therock_build_dir = Path(build_root_dir) / rcb_const.RCB__SDK_WORKSPACE_DIR_BASENAME / config_name
