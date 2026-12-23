@@ -31,6 +31,6 @@ patchelf==0.19.3.0; platform_system == "Linux"
 lit==18.1.8
 
 # AWS Redshift connector
-redshift_connector==2.1.8
+redshift_connector==2.1.14
 
 dvc[s3]
